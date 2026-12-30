@@ -1,14 +1,24 @@
 package cn.bijia.app.offline
 
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.IBinder
 import androidx.annotation.Keep
 import cn.bijia.app.device.LocalModelProblem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import kotlin.coroutines.EmptyCoroutineContext
 
 @Keep
-private object NativeEngine {
+internal object NativeEngine {
     init { System.loadLibrary("bijia_vision") }
     external fun create(): Long
     external fun load(id:Long, weights:ByteArray, projector:ByteArray, threads:Int, mini:Boolean):Boolean
@@ -17,49 +27,103 @@ private object NativeEngine {
     external fun destroy(id:Long)
 }
 
-/** One lazy model instance per search. Cancellation sets a native flag, freeing waits for decode. */
-internal class OnPhoneModel(private val pack:ModelPack, private val store:ModelStore) {
-    private val lock=Any()
-    private var handle=0L
-    private var ready=false
-
-    private fun answer(prompt:String,jpeg:ByteArray):String {
-        if(!store.installed(pack)) throw LocalModelProblem("模型尚未准备好，请重新选择模型。")
-        val id=synchronized(lock) {
-            if(handle==0L) handle=NativeEngine.create()
-            handle
+/** Calls are serialized by the task. Only the worker process owns native model state. */
+internal class OnPhoneModel(
+    private val app:Context, private val pack:ModelPack,
+    private val bindMs:Long=6_000, private val loadMs:Long=30_000, private val replyMs:Long=45_000,
+    private val progress:(String)->Unit={}
+) {
+    private class Binding:ServiceConnection {
+        val connected=kotlinx.coroutines.CompletableDeferred<IVision>()
+        @Volatile var lost=false
+        var loaded=false
+        override fun onServiceConnected(name:ComponentName,service:IBinder) {
+            connected.complete(IVision.Stub.asInterface(service))
         }
-        if(id==0L) throw LocalModelProblem("本机推理引擎初始化失败。")
-        if(!ready) {
-            val cores=Runtime.getRuntime().availableProcessors().coerceIn(1,4)
-            ready=NativeEngine.load(id,store.fileFor(pack.weights).absolutePath.toByteArray(),
-                store.fileFor(pack.vision).absolutePath.toByteArray(),cores,pack.id.startsWith("minicpm"))
-            if(!ready) throw LocalModelProblem("未能加载模型，请释放内存或选择较小的模型。")
+        private fun disconnected() {
+            lost=true
+            connected.completeExceptionally(LocalModelProblem("本机识别服务已退出。"))
         }
-        return NativeEngine.reply(id,prompt.toByteArray(),jpeg)?.toString(Charsets.UTF_8)
-            ?: throw java.io.IOException("本机模型未能识别当前内容，请换用更明确的商品名或型号。")
+        override fun onServiceDisconnected(name:ComponentName)=disconnected()
+        override fun onBindingDied(name:ComponentName)=disconnected()
+        override fun onNullBinding(name:ComponentName)=disconnected()
     }
+    private var binding:Binding?=null
 
-    suspend fun infer(prompt:String,jpeg:ByteArray):String = withContext(Dispatchers.Default) {
-        suspendCancellableCoroutine { continuation ->
-            continuation.invokeOnCancellation {
-                synchronized(lock) { if(handle!=0L) NativeEngine.cancel(handle) }
-            }
-            if(continuation.isActive) {
-                val result=runCatching { answer(prompt,jpeg) }.recoverCatching {
-                    when(it) {
-                        is LinkageError -> throw LocalModelProblem("本机引擎需要支持 ARM64 的安卓手机。")
-                        is OutOfMemoryError -> throw LocalModelProblem("可用内存不足，请尝试 1B 模型。")
-                        else -> throw it
-                    }
+    // A blocked Binder call must not be a child job that the deadline needs to join.
+    // Cancellation discards its result and releases the only binding to :vision.
+    private suspend fun <T:Any> call(ms:Long,step:String,block:()->T):T {
+        progress(step)
+        return withTimeoutOrNull(ms) {
+            suspendCancellableCoroutine<T> { continuation ->
+                Dispatchers.IO.dispatch(EmptyCoroutineContext) {
+                    if(continuation.isActive) continuation.resumeWith(runCatching(block))
                 }
-                continuation.resumeWith(result)
             }
-        }
+        } ?: throw LocalModelProblem("${step}超时，已停止本轮任务。")
     }
 
-    suspend fun close() = withContext(Dispatchers.Default+NonCancellable) {
-        val id=synchronized(lock) { handle.also { handle=0; ready=false } }
-        if(id!=0L) NativeEngine.destroy(id)
+    suspend fun infer(prompt:String,jpeg:ByteArray):String {
+        val answer=try {
+            val session=binding ?: Binding().also {
+                progress("正在启动本机识别服务")
+                if(!app.bindService(Intent(app,VisionService::class.java),it,Context.BIND_AUTO_CREATE))
+                    throw LocalModelProblem("无法启动本机识别服务。")
+                binding=it
+            }
+            val service=withTimeoutOrNull(bindMs) { session.connected.await() }
+                ?: throw LocalModelProblem("本机识别服务启动超时。")
+            if(session.lost) throw LocalModelProblem("本机识别服务已退出。")
+            if(!session.loaded) {
+                when(call(loadMs,"加载 ${pack.title}") { service.load(pack.id) }) {
+                    1 -> session.loaded=true
+                    -1 -> throw LocalModelProblem("本机模型文件不完整，请重新选择模型。")
+                    -2 -> throw LocalModelProblem("无法载入本机推理引擎。")
+                    -3 -> throw LocalModelProblem("可用内存不足，请尝试 1B 模型。")
+                    else -> throw LocalModelProblem("未能加载模型，请释放内存或选择较小的模型。")
+                }
+            }
+            call(replyMs,"本机模型识别页面") { service.recognize(prompt,binderImage(jpeg)) }
+        } catch(e:CancellationException) {
+            close()
+            throw e
+        } catch(e:LocalModelProblem) {
+            close()
+            throw e
+        } catch(_:OutOfMemoryError) {
+            close()
+            throw LocalModelProblem("识别页面时可用内存不足。")
+        } catch(_:Exception) {
+            close()
+            throw LocalModelProblem("本机识别服务中断，已停止本轮任务。")
+        }
+        return answer.takeIf { it.isNotBlank() } ?: throw IOException("本机模型未能识别当前页面。")
     }
+
+    fun close() {
+        val old=binding ?: return
+        binding=null
+        old.connected.cancel()
+        runCatching { app.unbindService(old) }
+    }
+}
+
+// Reduce only the copy sent to Binder. Preserve the original bytes as price evidence.
+private fun binderImage(jpeg:ByteArray):ByteArray {
+    if(jpeg.size<=VisionService.MAX_IMAGE) return jpeg
+    val bitmap=BitmapFactory.decodeByteArray(jpeg,0,jpeg.size) ?: throw IOException()
+    try {
+        val scale=minOf(1.0,1024.0/maxOf(bitmap.width,bitmap.height))
+        val small=Bitmap.createScaledBitmap(bitmap,(bitmap.width*scale).toInt().coerceAtLeast(1),
+            (bitmap.height*scale).toInt().coerceAtLeast(1),true)
+        try {
+            val buffer=ByteArrayOutputStream()
+            for(quality in listOf(82,60,38)) {
+                buffer.reset()
+                if(small.compress(Bitmap.CompressFormat.JPEG,quality,buffer) && buffer.size()<=VisionService.MAX_IMAGE)
+                    return buffer.toByteArray()
+            }
+            throw IOException()
+        } finally { if(small!==bitmap) small.recycle() }
+    } finally { bitmap.recycle() }
 }

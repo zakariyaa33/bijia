@@ -31,7 +31,6 @@ private fun modelSize(bytes:Long) = String.format(Locale.CHINA,"%.2f GB",bytes/1
 @Composable
 internal fun LocalModels(a:Agent) {
     val close={ a.panel=Panel.None }
-    val idle=a.mode==Mode.Idle
     var removing by remember { mutableStateOf<ModelPack?>(null) }
     Dialog(onDismissRequest=close,properties=DialogProperties(usePlatformDefaultWidth=false)) {
         Column(Modifier.widthIn(max=520.dp).fillMaxWidth().padding(12.dp,16.dp)
@@ -47,22 +46,17 @@ internal fun LocalModels(a:Agent) {
                 Row(verticalAlignment=Alignment.CenterVertically) {
                     val copied=modelSize((pack.bytes*fraction.toDouble()).toLong())
                     Subtle("${(fraction*100).toInt()}% · $copied / ${modelSize(pack.bytes)}",Modifier.weight(1f))
-                    TextButton(onClick={ a.stop() }) { Text("停止下载") }
+                    TextButton(onClick={ a.stop() }) { Text("暂停下载") }
                 }
             }
             Column(Modifier.weight(1f,fill=false).verticalScroll(rememberScrollState()).padding(vertical=6.dp),
                 verticalArrangement=Arrangement.spacedBy(10.dp)) {
+                Subtle("本机模型负责在副屏操作商城。下载完成后自动切换，GPT 继续负责规划和比价。")
                 modelPacks.forEach { pack ->
                     PackChoice(a,pack) { removing=pack }
                 }
-                if(a.access.token.isNotBlank()) {
-                    Subtle("GPT 会继续规划比价。只向云端发送文字、你选择的图片和提取后的报价，商城页面截图留在本机。")
-                }
             }
             if(a.notice.isNotBlank()) Subtle(a.notice,Modifier.padding(top=6.dp))
-            TextButton(onClick={ a.panel=Panel.Settings },modifier=Modifier.fillMaxWidth(),enabled=idle) {
-                Text("高级设置")
-            }
         }
     }
     removing?.let { pack ->
@@ -71,7 +65,7 @@ internal fun LocalModels(a:Agent) {
             title={ Text("删除本机模型？") },
             text={ Text("将删除 ${pack.title}（${modelSize(pack.bytes)}）。再次使用时需要重新下载。") },
             confirmButton={
-                TextButton(onClick={ removing=null; a.deletePack(pack) },enabled=idle) {
+                TextButton(onClick={ removing=null; a.deletePack(pack) },enabled=a.mode==Mode.Idle) {
                     Text("删除",color=MaterialTheme.colorScheme.error)
                 }
             },
@@ -84,12 +78,12 @@ internal fun LocalModels(a:Agent) {
 private fun PackChoice(a:Agent,pack:ModelPack,onRemove:()->Unit) {
     val bundled=a.modelStore.bundled(pack)
     val available=pack.id in a.availablePacks
-    val selected=available && a.localMode && a.selectedPack.id==pack.id
+    val selected=available && a.selectedPack.id==pack.id
     val downloading=a.mode==Mode.Download && a.downloadPack?.id==pack.id
     val state=when {
-        bundled -> "内置"
-        available -> "已下载"
-        else -> "下载大小"
+        bundled -> "已内置 · 无需下载"
+        available -> "已下载 · ${modelSize(pack.bytes)}"
+        else -> "下载 ${modelSize(pack.bytes)}"
     }
     Surface(shape=round(18),color=paper,border=BorderStroke(1.dp,if(selected || downloading) accent else line)) {
         Column(Modifier.fillMaxWidth().padding(start=14.dp,top=13.dp,end=12.dp,bottom=8.dp)) {
@@ -98,7 +92,10 @@ private fun PackChoice(a:Agent,pack:ModelPack,onRemove:()->Unit) {
                 if(pack==modelPacks.first()) Badge("推荐")
             }
             Row(Modifier.fillMaxWidth().padding(top=4.dp),verticalAlignment=Alignment.CenterVertically) {
-                Subtle("$state · ${modelSize(pack.bytes)}",Modifier.weight(1f))
+                Column(Modifier.weight(1f)) {
+                    Subtle(state)
+                    if(pack==modelPacks.last()) Subtle("占用较大，部分手机可能无法运行。")
+                }
                 if(available && !bundled) {
                     IconButton(onClick=onRemove,enabled=a.mode==Mode.Idle) {
                         Icon(Icons.Rounded.DeleteOutline,"删除${pack.title}",Modifier.size(20.dp))
@@ -110,7 +107,7 @@ private fun PackChoice(a:Agent,pack:ModelPack,onRemove:()->Unit) {
                     available -> "使用"
                     else -> "下载"
                 }
-                Button(onClick={ a.usePack(pack) },enabled=a.mode==Mode.Idle,
+                Button(onClick={ a.usePack(pack) },enabled=a.mode==Mode.Idle && !selected,
                     modifier=Modifier.semantics { contentDescription=label+pack.title },
                     shape=round(12),contentPadding=PaddingValues(horizontal=12.dp,vertical=8.dp),
                     colors=if(selected) ButtonDefaults.filledTonalButtonColors() else ButtonDefaults.buttonColors()) {

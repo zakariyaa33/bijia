@@ -28,7 +28,7 @@ internal fun allowedTarget(e:VScreenElement):Boolean {
 }
 
 internal fun VScreenFrame.guard(pkg:String) {
-    if(app!=pkg || width !in 1..10000 || height !in 1..10000) fail("副屏窗口已改变")
+    if(app!=pkg || width !in 1..10000 || height !in 1..10000) fail("商城窗口已改变")
     if(ShopRules.sensitive(text) || ShopRules.terminal(text) ||
         ShopRules.stage(text)=="购物车" || Regex("去结算|收货地址|收件人|请先验证|支付方式").containsMatchIn(text)) {
         fail("遇到登录、验证或交易页面，已停止操作")

@@ -15,6 +15,11 @@ class SearchTest {
     private val input=field(3,"搜索商品",editable=true)
     private val submitted=RuntimeException("End of search fixture")
 
+    // Coroutine stack-trace recovery can copy the exception at a timeout boundary.
+    private fun assertSubmitted(result:Throwable?) {
+        assertSame(submitted,generateSequence(result) { it.cause }.lastOrNull())
+    }
+
     // Drive the public visit entry up to submission. DeviceRunTest covers the subsequent product visit.
     private inner class Shop(initial:VScreenFrame,vararg frames:VScreenFrame):Screen {
         private var current=initial
@@ -57,13 +62,13 @@ class SearchTest {
             page(field(9,"搜索键盘",x=265),field(2,"立即购买"),field(4,"¥399")),
             page(input),page(input),page(input),page(input.copy(focused=true))
         )
-        assertSame(submitted,shop.search())
+        assertSubmitted(shop.search())
         assertEquals(listOf("tap 9","tap 3","type $query","enter"),shop.calls)
     }
 
     @Test fun anAlreadyFocusedFieldWinsOverTheSubmitButton()=runBlocking {
         val shop=Shop(page(input.copy(text="推荐关键词",focused=true),field(5,"搜索",x=920)))
-        assertSame(submitted,shop.search())
+        assertSubmitted(shop.search())
         assertEquals(listOf("type $query","tap 5"),shop.calls)
     }
 
@@ -76,10 +81,12 @@ class SearchTest {
         }
     }
 
-    @Test fun ocrWithoutAnInputNodeExplainsRequiredAccessibility()=runBlocking {
+    @Test fun missingInputNodeExplainsHowToRetryAndNeverTypesBlindly()=runBlocking {
         val bar=page(field(5,"搜索商品",ocr=true))
         val shop=Shop(bar,bar,page(field(6,"热门关键词",ocr=true)))
-        assertTrue(shop.search()?.message.orEmpty().contains("Agent-VScreen 的只读无障碍"))
+        val message=shop.search()?.message.orEmpty()
+        assertTrue(message.contains("未找到可输入的搜索框"))
+        assertFalse(message.contains("Agent-VScreen"))
         assertEquals(listOf("tap 5"),shop.calls)
     }
 

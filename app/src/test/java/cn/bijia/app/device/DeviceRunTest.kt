@@ -2,6 +2,9 @@ package cn.bijia.app.device
 
 import cn.bijia.app.*
 import cn.bijia.app.ai.Recheck
+import cn.bijia.app.ai.OpenAi
+import cn.bijia.app.ai.objects
+import java.io.IOException
 import kotlinx.coroutines.*
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -77,6 +80,132 @@ class DeviceRunTest {
         assertEquals(2,decisions)
     }
 
+    @Test fun guidedSearchWaitsForFreshInstructionsAndReturnsTheReviewedResults()=runBlocking {
+        val sessions=mutableListOf<Shop>()
+        val records=mutableListOf<Offer>()
+        val progress=mutableListOf<String>()
+        val run=DeviceRun({ Shop().also { sessions+=it } },{ _,_ -> nodes },
+            { _,_ -> error("unexpected local planning") },{},{},{ o,_ ->
+                records+=o
+                o.copy(evidence="private-frame-id")
+            },{})
+        var calls=0
+        val summary=run.guided(plan,platforms.keys.toList(),"标准",{ request,turn ->
+            assertEquals(plan,request)
+            assertTrue(sessions.all { it.calls.last()=="release" })
+            val input=turn.payload(JSONObject())
+            val choices=input.getJSONArray("可选操作").objects()
+            val seen=input.getJSONArray("商品列表").objects()
+            assertFalse(input.toString().contains("private-frame-id"))
+            assertFalse(input.toString().contains("立即购买"))
+            assertEquals(calls,seen.sumOf { it.getJSONArray("已查报价").length() })
+            val action=when(calls++) {
+                0 -> choices.single { it.optString("平台")=="京东" }
+                1 -> {
+                    assertEquals("京东",seen.single().getString("平台"))
+                    assertEquals(3299.0,seen.single().getJSONArray("已查报价").getJSONObject(0).getDouble("页面价格"),0.0)
+                    choices.single { it.optString("规格")=="512GB" }
+                }
+                2 -> {
+                    assertFalse(choices.any { it.getString("操作")=="比较" || it.getString("操作")=="补查" })
+                    choices.single { it.optString("平台")=="拼多多" }
+                }
+                3 -> choices.single { it.optString("平台")=="淘宝" }
+                else -> choices.single { it.getString("操作")=="比较" }
+            }
+            action.getString("ref")
+        },{ _,products ->
+            assertEquals(listOf("京东","拼多多","淘宝"),products.map { it.platform })
+            assertEquals(listOf(3299.0,3999.5),products.first().offers.map { it.price })
+            assertEquals(4,records.size)
+            "已按实际记录分组"
+        },{ progress+=it })
+        assertEquals(5,calls)
+        assertEquals(listOf("京东","京东","拼多多","淘宝",""),progress)
+        assertEquals("已按实际记录分组",summary)
+    }
+
+    @Test fun realResponsesClientDrivesTheWholeLoopWithoutUploadingShopScreens()=runBlocking {
+        val sent=java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
+        LoopbackResponses { request ->
+            sent+=request
+            when(sent.size) {
+                1 -> """{"query":"手机 A","spec":"国行","intent":"compare","depth":"快速","question":""}"""
+                2 -> """{"action":"t0a1"}"""
+                3 -> """{"action":"t1a0"}"""
+                4 -> """{"action":"t2a0"}"""
+                5 -> """{"action":"t3a3"}"""
+                else -> """{"groups":[{"refs":["q1","q0","q2"]}]}"""
+            }
+        }.use { server ->
+            val ai=OpenAi(server.token,defaultModel,server.endpoint)
+            val task=ai.plan("用户 手机 A 国行",null,true)
+            val actions=mutableListOf<String>()
+            val run=DeviceRun({ Shop() },{ _,image ->
+                assertArrayEquals(byteArrayOf(1,2,3),image)
+                nodes
+            },ai::recheck,{},{},{ offer,_ ->
+                actions+=offer.platform
+                offer.copy(evidence="never-upload-this")
+            },{})
+            val result=run.guided(task,platforms.keys.toList(),task.depth,ai::direct,ai::finalReview)
+            assertEquals(listOf("京东","淘宝","拼多多"),actions)
+            assertTrue(result.contains("页面同价") && result.contains("¥3299"))
+            assertEquals(6,sent.size)
+            sent.forEach { body ->
+                assertFalse(body.has("tools"))
+                assertFalse(body.getBoolean("store"))
+                assertFalse(body.toString().contains("never-upload-this"))
+                val parts=body.getJSONArray("input").getJSONObject(0).getJSONArray("content")
+                assertEquals(1,parts.length())
+                assertEquals("input_text",parts.getJSONObject(0).getString("type"))
+            }
+            val afterFirst=sent[2].getJSONArray("input").getJSONObject(0)
+                .getJSONArray("content").getJSONObject(0).getString("text")
+            assertTrue(afterFirst.contains("京东") && afterFirst.contains("3299"))
+        }
+    }
+
+    @Test fun guidedRejectsReplayAndStopsAfterCloudFailureKeepingLocalRecords()=runBlocking {
+        for(bad in listOf("stale","tap #7","购买",null)) {
+            val sessions=mutableListOf<Shop>()
+            val records=mutableListOf<Offer>()
+            val run=DeviceRun({ Shop().also { sessions+=it } },{ _,_ -> nodes },
+                { _,_ -> error("no fallback") },{},{},{ o,_ -> records+=o;o },{})
+            var last:String?=null
+            val failure=runCatching {
+                run.guided(plan,listOf("京东"),"快速",{ _,turn ->
+                    val choices=turn.payload(JSONObject()).getJSONArray("可选操作").objects()
+                    if(last==null) {
+                        assertEquals("京东",choices.single().getString("平台"))
+                        choices.single().getString("ref").also { last=it }
+                    } else when(bad) {
+                        null -> throw IOException("GPT 连接中断")
+                        "stale" -> last!!
+                        else -> bad
+                    }
+                },{ _,_ -> error("unexpected final review") })
+            }.exceptionOrNull()
+            assertTrue(failure is IOException)
+            assertEquals("release",sessions.single().calls.last())
+            assertEquals("京东",records.single().platform)
+        }
+    }
+
+    @Test fun cancelledCloudDecisionCannotLaunchAShop()=runBlocking {
+        var sessions=0
+        val started=CompletableDeferred<Unit>()
+        val run=DeviceRun({ sessions++;Shop() },{ _,_ -> nodes },
+            { _,_ -> error("no local planning") },{},{},{ o,_ -> o },{})
+        val task=launch {
+            run.guided(plan,listOf("淘宝"),"快速",{ _,_ -> started.complete(Unit); awaitCancellation() },
+                { _,_ -> error("no review") })
+        }
+        withTimeout(2500) { started.await() }
+        task.cancelAndJoin()
+        assertEquals(0,sessions)
+    }
+
     @Test fun ambiguousHomeUsesLocalVisionAndChecksThatTheNodeIsStillLive() = runBlocking {
         val shop=Shop().apply { now=frame("推荐关键词","消息") }
         var reads=0
@@ -94,6 +223,68 @@ class DeviceRunTest {
         },{},{},{})
         assertTrue(runCatching { stale.collect("快速"){_,_ -> } }.isFailure)
         assertEquals(listOf("launch"),changed.calls)
+    }
+
+    @Test fun visitReportsEachStageAndDoesNotLogRawPageLabels()=runBlocking {
+        val messages=mutableListOf<String>()
+        val shop=Shop().apply { now=frame("推荐关键词","消息") }
+        val visit=ShopVisit("京东",plan,shop,{ _,_ ->
+            if(messages.last()=="本机识别首页搜索入口") """{"text":"推荐关键词","n":1}""" else nodes
+        },{},{ messages+=it },{})
+        visit.collect("快速") { _,_ -> }
+        assertEquals(listOf("打开商城并读取首页","等待首页搜索入口","定位首页搜索入口",
+            "获取首页搜索入口截图","本机识别首页搜索入口","复核首页搜索入口","点击首页搜索入口",
+            "等待商品搜索框","输入搜索词","等待搜索词写入并核对","提交搜索词","等待商品列表加载",
+            "筛选商品列表第 1 页","复核商品标题","点击商品标题","等待商品详情和价格加载",
+            "获取商品详情及报价截图","本机识别商品详情及报价"),messages)
+    }
+
+    @Test fun stalledLaunchRefreshTapWaitAndCaptureReportTheStageWithoutRetrying()=runBlocking {
+        for(stage in listOf("打开商城并读取首页","复核首页搜索入口","点击首页搜索入口",
+            "等待首页搜索入口","获取商品详情及报价截图")) {
+            var blockers=0
+            suspend fun stall():Nothing {
+                blockers++
+                awaitCancellation()
+            }
+            val shop=object:Shop() {
+                override suspend fun launch(pkg:String)=when(stage) {
+                    "打开商城并读取首页" -> stall()
+                    "等待首页搜索入口" -> frame("加载中")
+                    else -> super.launch(pkg)
+                }
+                override suspend fun look()=if(stage=="复核首页搜索入口") stall() else super.look()
+                override suspend fun tap(n:Int)=if(stage=="点击首页搜索入口") stall() else super.tap(n)
+                override suspend fun capture(frame:VScreenFrame):VScreenFrame=stall()
+            }
+            val log=mutableListOf<String>()
+            val visit=ShopVisit("京东",plan,shop,{ _,_ -> error("unexpected inference") },{},
+                { log+=it },{ stall() },VisitTimeouts(100,100,100,100,100))
+            val failure=withTimeout(2_000) {
+                runCatching { visit.collect("快速") { _,_ -> error("unexpected offer") } }.exceptionOrNull()
+            }
+            assertTrue(failure is IOException)
+            assertTrue(failure?.message.orEmpty().contains("${stage}超时"))
+            assertEquals(stage,log.last())
+            assertEquals(1,blockers)
+        }
+    }
+
+    @Test fun callerCancellationIsNeverReportedAsAVisitTimeout()=runBlocking {
+        val started=CompletableDeferred<Unit>()
+        val shop=object:Shop() {
+            override suspend fun launch(pkg:String):VScreenFrame {
+                started.complete(Unit)
+                awaitCancellation()
+            }
+        }
+        val visit=ShopVisit("京东",plan,shop,{ _,_ -> error("unexpected inference") },{},{},{})
+        val task=launch { visit.collect("快速") { _,_ -> error("unexpected offer") } }
+        withTimeout(2_000) {
+            started.await()
+            task.cancelAndJoin()
+        }
+        assertTrue(task.isCancelled)
     }
 
     @Test fun conflictingOrIncompleteVisionChoicesCannotTriggerATap()=runBlocking {

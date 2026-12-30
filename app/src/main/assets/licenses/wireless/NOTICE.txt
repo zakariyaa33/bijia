@@ -1,0 +1,22 @@
+Local wireless pairing components
+
+LibADB Android 3.1.1, Muntashir Al-Islam and contributors
+https://github.com/MuntashirAkon/libadb-android/tree/3.1.1
+Apache License 2.0 (see ../offline/Apache-2.0.txt)
+
+spake2-android 2.2.1, Muntashir Al-Islam and contributors
+https://github.com/MuntashirAkon/spake2-java/tree/2.2.1
+GNU Lesser General Public License v3 (see spake2-LGPL-3.0.txt and GPL-3.0.txt)
+Unmodified library source and build instructions are available at the versioned link above.
+
+Conscrypt Android 2.5.3, the Android Open Source Project and contributors
+https://github.com/google/conscrypt/tree/2.5.3
+See Conscrypt.txt
+
+Bouncy Castle Java 1.81, The Legion of the Bouncy Castle Inc.
+https://github.com/bcgit/bc-java/tree/r1rv81
+See BouncyCastle.txt
+
+Shizuku API 13.1.5, RikkaApps and contributors
+https://github.com/RikkaApps/Shizuku-API
+Apache License 2.0 (see ../offline/Apache-2.0.txt)

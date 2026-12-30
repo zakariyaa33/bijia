@@ -21,7 +21,20 @@ keystore.properties
 signing.properties
 shijia-connection.bin*
 node_modules/
+# Keep the transfer tools' sources with their relative APK paths.
 dist/
+!/dist/
+/dist/*
+!/dist/扫码传拾价.cmd
+!/dist/tools/
+/dist/tools/*
+!/dist/tools/send-apk.cjs
+!/dist/tools/LanDrop/
+/dist/tools/LanDrop/*
+!/dist/tools/LanDrop/*.cs
+!/dist/tools/LanDrop/*.xaml
+!/dist/tools/LanDrop/App.manifest
+!/dist/tools/LanDrop/build.ps1
 *.apks
 *.log
 *.hprof

@@ -4,7 +4,7 @@
     android:packageNames="com.taobao.taobao,com.jingdong.app.mall,com.xunmeng.pinduoduo"
     android:accessibilityEventTypes="typeWindowStateChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagReportViewIds"
+    android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows"
     android:notificationTimeout="200"
     android:canRetrieveWindowContent="true"
     android:canTakeScreenshot="true"

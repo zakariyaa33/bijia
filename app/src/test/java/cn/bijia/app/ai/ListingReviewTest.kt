@@ -2,6 +2,7 @@ package cn.bijia.app.ai
 
 import cn.bijia.app.LoopbackResponses
 import cn.bijia.app.Offer
+import cn.bijia.app.Plan
 import cn.bijia.app.device.Listing
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
@@ -22,6 +23,57 @@ class ListingReviewTest {
     private val offer = Offer("京东", "手机 A", "甲店", 2500.0, "黑色，128 GB")
     private val item = Listing("jd", "京东", offer.title, offer.shop,
         listOf("黑色", "128 GB", "256 GB", "256 GB", " ", "立即购买", "加入购物车"), listOf(offer))
+
+    @Test fun guidanceUsesOnlyApprovedActionReferencesAndFilteredProductFieldsOverHttps() = runBlocking {
+        val sent = CopyOnWriteArrayList<JSONObject>()
+        val product = item.copy(shop = "配送至测试小区", offers = listOf(offer.copy(
+            discount = "联系 138****2345", evidence = "private-frame-id", note = "售价 ¥2500",
+            shop = "配送至测试小区", url = "https://example.org/private", risk = "private-risk"
+        )))
+        val turn = Guidance(listOf("淘宝"), listOf("京东"), listOf(product), emptySet())
+        val plan = Plan("手机 A", "国行")
+        val ref = turn.payload(JSONObject()).getJSONArray("可选操作").objects()
+            .single { it.optString("规格") == "256 GB" }.getString("ref")
+        val replies = listOf(json("action" to ref), json("action" to ref, "tap" to "支付"),
+            json("groups" to JSONArray().put(json("refs" to JSONArray().put("q0")))))
+        LoopbackResponses { body ->
+            sent.add(body)
+            replies.getOrNull(sent.lastIndex)?.toString() ?: "{}"
+        }.use { fixture ->
+            val ai = OpenAi(fixture.token, "test-model", fixture.endpoint)
+            assertEquals(NextStep.Inspect(Recheck("jd", "256 GB")), turn.resolve(ai.direct(plan, turn)))
+            assertTrue(runCatching { ai.direct(plan, turn) }.isFailure)
+            assertTrue(ai.finalReview(plan, listOf(product)).contains("店铺未显示 ¥2500"))
+        }
+        assertEquals(3, sent.size)
+        for (body in sent) {
+            assertFalse(body.getBoolean("store"))
+            assertFalse(body.has("tools"))
+            val content = body.getJSONArray("input").getJSONObject(0).getJSONArray("content")
+            assertEquals(1, content.length())
+            val text = content.getJSONObject(0).getString("text")
+            assertTrue(text.contains("售价 ¥2500"))
+            for (secret in listOf("测试小区", "138****2345", "private", "加入购物车", "立即购买")) {
+                assertFalse(text.contains(secret))
+            }
+        }
+        val schema = sent.first().getJSONObject("text").getJSONObject("format").getJSONObject("schema")
+        assertEquals("string", schema.getJSONObject("properties").getJSONObject("action").getString("type"))
+        assertFalse(schema.getBoolean("additionalProperties"))
+    }
+
+    @Test fun guidanceOmitsAttemptedChecksAndLimitsEachItemAndTotal() {
+        val options = listOf("A", "B", "C", "D", "E")
+        val products = listOf("one", "two", "three").map { item.copy(id = it, options = options) }
+        val checks = options.take(3).map { Recheck("one", it) }.toSet() + Recheck("two", "A")
+        val next = Guidance(emptyList(), listOf("京东"), products, checks)
+            .payload(JSONObject()).getJSONArray("可选操作").objects()
+        assertFalse(next.any { it.optString("商品编号") == "one" })
+        assertFalse(next.any { it.optString("商品编号") == "two" && it.optString("规格") == "A" })
+        assertTrue(next.any { it.optString("商品编号") == "two" && it.optString("规格") == "B" })
+        val limit = checks + setOf(Recheck("two", "B"), Recheck("three", "B"))
+        assertTrue(Guidance(emptyList(), listOf("京东"), products, limit).readyToCompare)
+    }
 
     @Test fun planningRecheckAndReviewUseOnlyStructuredTextOverLoopbackHttps() = runBlocking {
         val sent = CopyOnWriteArrayList<JSONObject>()

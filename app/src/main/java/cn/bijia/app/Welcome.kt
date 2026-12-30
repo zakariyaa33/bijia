@@ -28,9 +28,9 @@ import kotlin.math.roundToInt
 private data class Prompt(val title:String,val description:String,val query:String,val tint:Color)
 
 private val examples=listOf(
-    Prompt("PS5 光驱版","哪家到手价最低？","PS5 光驱版，哪家到手价最低？",Color(0xFFE8E8FF)),
-    Prompt("整箱纯牛奶","按每升单价，找出最划算的一箱","纯牛奶哪箱更划算？按每升比较",Color(0xFFDDEFFF)),
-    Prompt("降噪耳机","预算 1500 元，通勤用哪款？","预算 1500 元，帮我对比适合通勤的降噪耳机",Color(0xFFFFEADA))
+    Prompt("PS5 光驱版","比较三家商城的同款价格","PS5 光驱版",Color(0xFFE8E8FF)),
+    Prompt("整箱纯牛奶","250 毫升 × 24 盒","纯牛奶 250ml 24盒",Color(0xFFDDEFFF)),
+    Prompt("降噪耳机","索尼 WH-1000XM5 黑色","索尼 WH-1000XM5 黑色",Color(0xFFFFEADA))
 )
 
 // The four transparent illustrations share a single decoded bitmap.
@@ -100,15 +100,10 @@ internal fun Welcome(a:Agent) {
                 }
             }
             Spacer(Modifier.height(if(compact) 12.dp else 22.dp))
-            Row(Modifier.align(Alignment.CenterHorizontally).clip(round(16)).clickable {
-                a.panel=if(a.localMode) Panel.Models else Panel.Settings
-            }
-                .padding(horizontal=14.dp,vertical=10.dp),verticalAlignment=Alignment.CenterVertically) {
-                Icon(Icons.Rounded.AutoAwesome,null,
-                    Modifier.size(15.dp),tint=soft)
-                Text(if(a.localMode) a.selectedPack.title else a.access.model,Modifier.padding(horizontal=6.dp),
-                    color=soft,fontSize=12.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
-                Icon(Icons.Rounded.ChevronRight,null,Modifier.size(14.dp),tint=soft)
+            Row(Modifier.align(Alignment.CenterHorizontally).padding(vertical=10.dp),verticalAlignment=Alignment.CenterVertically) {
+                Icon(Icons.Rounded.VerifiedUser,null,Modifier.size(15.dp),tint=soft)
+                Text("GPT 规划和比价，本机模型在副屏查价",
+                    Modifier.padding(horizontal=6.dp),color=soft,fontSize=12.sp)
             }
             Spacer(Modifier.height(12.dp))
         }

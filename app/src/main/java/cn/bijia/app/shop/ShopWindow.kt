@@ -29,7 +29,15 @@ internal class Widget(val node: Node, val label: String, val parent: Widget?) {
     val direct = node.isClickable && !node.isEditable && !blocked
     val children = mutableListOf<Widget>()
 
-    fun descendants(): List<Widget> = children.flatMap { listOf(it) + it.descendants() }
+    fun descendants(): List<Widget> = buildList {
+        fun appendChildren(item: Widget) {
+            for (child in item.children) {
+                add(child)
+                appendChildren(child)
+            }
+        }
+        appendChildren(this@Widget)
+    }
 
     // Only an explicit control, or an unambiguous, non-transactional wrapper immediately
     // around it. Never click a generic confirm button, or click by screen coordinates.
@@ -49,11 +57,12 @@ internal class ShopWindow(
     private val pkg: String,
     private val term: String,
     private val allowCart: Boolean,
+    private val readRoot: () -> Node? = { service.rootInActiveWindow },
     private val active: () -> Boolean
 ) {
     private fun root(): Node? {
         if (!active() || service.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false) return null
-        return service.rootInActiveWindow?.takeIf { it.packageName?.toString() == pkg }
+        return readRoot()?.takeIf { it.packageName?.toString() == pkg }
     }
 
     inner class Page(val items: List<Widget>, val windowId: Int) {
@@ -143,10 +152,13 @@ internal class ShopWindow(
     fun inspect(): Page? {
         val root = root() ?: return null
         val items = mutableListOf<Widget>()
-        var budget = 620
+        // Charge every requested slot before the Binder call, including missing
+        // children and nodes rejected for belonging to a different window.
+        var remaining = 619 // plus the root
+        val seen = hashSetOf<Node>()
         fun visit(node: Node, parent: Widget?, depth: Int) {
             if (!active() || node.packageName?.toString() != pkg || node.windowId != root.windowId) return
-            if (depth > 48 || budget-- <= 0) throw NeedsManual("页面过于复杂，请改用商品截图")
+            if (depth > 48 || !seen.add(node)) throw NeedsManual("页面过于复杂，请改用商品截图")
             if (node.isPassword) throw NeedsManual("请自行完成验证，返回商品页后点读取")
             val visible = node.isVisibleToUser
             val editable = node.isEditable
@@ -160,7 +172,10 @@ internal class ShopWindow(
                 items.add(it)
                 parent?.children?.add(it)
             } else null
-            for (idx in 0 until node.childCount) {
+            val children = node.childCount
+            if (children > remaining) throw NeedsManual("页面过于复杂，请改用商品截图")
+            remaining -= children
+            for (idx in 0 until children) {
                 if (!active()) return
                 node.getChild(idx)?.let { visit(it, item, depth + 1) }
             }

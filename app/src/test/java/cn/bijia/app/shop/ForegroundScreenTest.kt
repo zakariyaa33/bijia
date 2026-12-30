@@ -26,7 +26,12 @@ class ForegroundScreenTest {
     @Implements(AccessibilityService::class)
     class WindowShadow : ShadowAccessibilityService() {
         var root: Node? = null
-        @Implementation fun getRootInActiveWindow() = root
+        var transition: List<Node?> = emptyList()
+        var reads = 0
+        @Implementation fun getRootInActiveWindow(): Node? {
+            val index = reads++
+            return if (index < transition.size) transition[index] else root
+        }
     }
 
     private val pkg = ShopRules.packages.getValue("京东")
@@ -95,6 +100,71 @@ class ForegroundScreenTest {
         assertThrows(IOException::class.java) { page(button("登录")) }
     }
 
+    @Test fun duplicateOrExcessiveChildrenNeverProducePartialPages() {
+        val root = button("搜索").node
+        val child = button("PS5 光驱版").node
+        val window = ShopWindow(owner, pkg, "", false, { root }) { true }
+        shadowOf(root).addChild(child)
+        assertEquals(2, window.inspect()?.items?.size)
+        shadowOf(root).addChild(child)
+        assertThrows(NeedsManual::class.java) { window.inspect() }
+        val large = button("搜索").node
+        repeat(620) { shadowOf(large).addChild(child) }
+        val largeWindow = ShopWindow(owner, pkg, "", false, { large }) { true }
+        assertThrows(NeedsManual::class.java) { largeWindow.inspect() }
+    }
+
+    @Test @Config(shadows = [WindowShadow::class])
+    fun firstVisitWaitsForOwnWindowAfterSettingsBeforeTryingToLaunch() {
+        ShopBridge.attach(owner)
+        val window = shadowOf(owner) as WindowShadow
+        val settings = button("系统设置").node.apply { packageName = "com.android.settings" }
+        window.transition = listOf(null, settings)
+        window.root = button("拾价").node.apply { packageName = owner.packageName }
+        val screen = ShopBridge.foregroundScreen().waitForLauncherOnce()
+        // There is no shop installed in this fixture. Only after the launcher reappears
+        // should we reach its package lookup, rather than reporting lost focus.
+        val failure = assertThrows(IOException::class.java) { runBlocking { screen.launch(pkg) } }
+        assertEquals("无法打开商城，请检查是否安装在同一用户空间", failure.message)
+        assertEquals(4, window.reads) // absent, Settings, own window, final focus check
+        runBlocking { screen.release() }
+    }
+
+    @Test @Config(shadows = [WindowShadow::class])
+    fun firstVisitTimesOutWithoutLeavingSettings() {
+        ShopBridge.attach(owner)
+        val window = shadowOf(owner) as WindowShadow
+        window.root = button("系统设置").node.apply { packageName = "com.android.settings" }
+        val screen = ShopBridge.foregroundScreen().waitForLauncherOnce()
+        val error = assertThrows(ScreenInterrupted::class.java) { runBlocking { screen.launch(pkg) } }
+        assertTrue(error.message.orEmpty().contains("尚未就绪"))
+        runBlocking { screen.release() }
+    }
+
+    @Test @Config(shadows = [WindowShadow::class])
+    fun waitingIsOptInAndCannotFollowFocusIntoAnotherAppOrShop() {
+        ShopBridge.attach(owner)
+        val window = shadowOf(owner) as WindowShadow
+        val home = button("拾价").node.apply { packageName = owner.packageName }
+        val foreign = button("其他应用").node.apply { packageName = "other.app" }
+        val shop = button("京东").node
+        window.root = home
+        fun reject(sequence: List<Node?>, first: Boolean) {
+            window.transition = sequence
+            window.reads = 0
+            val screen = ShopBridge.foregroundScreen()
+            if (first) screen.waitForLauncherOnce()
+            assertThrows(ScreenInterrupted::class.java) { runBlocking { screen.launch(pkg) } }
+            assertEquals(sequence.size, window.reads)
+            runBlocking { screen.release() }
+        }
+        reject(listOf(null), false)
+        reject(listOf(foreign), true)
+        reject(listOf(null, shop), true)
+        reject(listOf(home, foreign), true)
+        reject(listOf(home, shop), true)
+    }
+
     @Test @Config(shadows = [WindowShadow::class])
     fun foregroundVisitWritesAndSubmitsOnlyVerifiedTextAndStopsOnPasswordOrAppSwitch() {
         ShopBridge.attach(owner)
@@ -136,7 +206,7 @@ class ForegroundScreenTest {
 
     @Test fun lockedOrInterruptedSessionsCannotLaunchAndOldReleaseCannotCloseNextSession() {
         ShopBridge.attach(owner)
-        val initial = ShopBridge.foregroundScreen()
+        val initial = ShopBridge.foregroundScreen().waitForLauncherOnce()
         assertThrows(IllegalArgumentException::class.java) { runBlocking { initial.launch("other.app") } }
         val keyguard = shadowOf(requireNotNull(owner.getSystemService(KeyguardManager::class.java)))
         keyguard.setKeyguardLocked(true)

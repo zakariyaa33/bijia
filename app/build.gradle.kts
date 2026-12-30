@@ -1,3 +1,5 @@
+import java.security.MessageDigest
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -5,6 +7,52 @@ plugins {
 }
 
 val builtinPreview = providers.gradleProperty("builtinPreview").isPresent
+
+// Keep the large model out of debug unit tests. Release builds must never
+// silently ship just a Git LFS pointer or one half of the vision model.
+abstract class BundleLocalModel : DefaultTask() {
+    @get:InputFile abstract val catalog: RegularFileProperty
+    @get:InputDirectory abstract val models: DirectoryProperty
+    @get:OutputDirectory abstract val assets: DirectoryProperty
+
+    @TaskAction
+    fun bundle() {
+        val pattern = Regex("""gguf\(\s*MINICPM_1B\s*,\s*"([\w.+-]+\.gguf)"\s*,\s*([0-9_]+)L\s*,\s*"([a-f0-9]{64})"\s*\)""")
+        val files = pattern.findAll(catalog.get().asFile.readText()).map { it.destructured }.toList()
+        check(files.size == 2 && files[0].component1() != files[1].component1()) { "Invalid 1B model catalog" }
+        val dest = assets.dir("bundled").get().asFile
+        dest.mkdirs()
+        for ((name, size, expected) in files) {
+            val source = models.file(name).get().asFile
+            check(source.isFile && source.length() == size.replace("_", "").toLong()) {
+                "Missing or incomplete models/default/$name. Run prepare-models.ps1 first."
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+            source.inputStream().use { input ->
+                dest.resolve(name).outputStream().use { output ->
+                    val buffer = ByteArray(1024 * 1024)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        digest.update(buffer, 0, count)
+                        output.write(buffer, 0, count)
+                    }
+                }
+            }
+            check(digest.digest().joinToString("") { "%02x".format(it) } == expected) {
+                "SHA-256 mismatch for $name"
+            }
+        }
+    }
+}
+
+val bundleLocalModel = tasks.register<BundleLocalModel>("bundleLocalModel") {
+    catalog.set(layout.projectDirectory.file("src/main/java/cn/bijia/app/offline/ModelCatalog.kt"))
+    models.set(rootProject.layout.projectDirectory.dir("models/default"))
+}
+androidComponents.onVariants(androidComponents.selector().withBuildType("release")) { variant ->
+    variant.sources.assets!!.addGeneratedSourceDirectory(bundleLocalModel, BundleLocalModel::assets)
+}
 
 android {
     namespace = "cn.bijia.app"
@@ -16,8 +64,8 @@ android {
         applicationId = "cn.bijia.app"
         minSdk = 30
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.2.1"
+        versionCode = 11
+        versionName = "0.4.4"
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild.cmake {
             arguments += "-DANDROID_STL=c++_static"
@@ -29,7 +77,8 @@ android {
         path = file("src/main/cpp/CMakeLists.txt")
         version = "3.22.1"
     }
-    buildFeatures { compose = true }
+    androidResources { noCompress += "gguf" }
+    buildFeatures { compose = true; aidl = true }
     testOptions {
         unitTests.isIncludeAndroidResources = true
     }
@@ -45,7 +94,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
 
@@ -65,6 +114,11 @@ val prepareTestRuntime by tasks.registering(Sync::class) {
     from(robolectricRuntime)
     into(layout.buildDirectory.dir("test-android-sdk"))
 }
+// Robolectric ships the JDK build of Conscrypt. The Android JNI library can
+// only run on the phone and must not shadow that provider in host-side tests.
+configurations.matching { it.name.endsWith("UnitTestRuntimeClasspath") }.configureEach {
+    exclude(group = "org.conscrypt", module = "conscrypt-android")
+}
 tasks.withType<Test>().configureEach {
     dependsOn(prepareTestRuntime)
     maxHeapSize = "2g"
@@ -79,6 +133,10 @@ kotlin {
 }
 
 dependencies {
+    implementation("com.github.MuntashirAkon:libadb-android:3.1.1")
+    implementation("org.conscrypt:conscrypt-android:2.5.3")
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.activity:activity-compose:1.9.3")

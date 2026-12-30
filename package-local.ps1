@@ -1,3 +1,4 @@
+#Requires -Version 7.0
 # Windows personal release build. Keep .local/signing private.
 # The password is encrypted with DPAPI for this Windows account.
 [CmdletBinding()]
@@ -35,8 +36,10 @@ try {
     foreach ($file in "$jdk/bin/keytool.exe", "$jdk/bin/java.exe", "$tools/aapt2.exe", "$tools/zipalign.exe", $signer) {
         if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing release tool $file" }
     }
+    & .\prepare-models.ps1
     & .\build-local.ps1 --offline assembleRelease testDebugUnitTest
     Assert-ToolResult 'Release build or tests'
+    & .\tools\tests\tls-client\run.ps1 -JdkHome $jdk
 
     $unsigned = 'app/build/outputs/apk/release/app-release-unsigned.apk'
     $manifest = & "$tools/aapt2.exe" dump badging $unsigned
@@ -91,6 +94,8 @@ try {
     & "$tools/zipalign.exe" -c -P 16 4 $signed
     Assert-ToolResult 'Signed APK alignment check'
     Assert-ShijiaSignature $signed
+    & .\tools\tests\check-display-dex.ps1 -Apk $signed
+    & .\prepare-models.ps1 -VerifyApk $signed
     if ($CheckOnly) {
         Write-Output "Verified $filename (versionCode $versionCode). No release files changed."
         return

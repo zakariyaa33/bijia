@@ -2,8 +2,11 @@ package cn.bijia.app.device
 
 import cn.bijia.app.Offer
 import cn.bijia.app.Plan
+import cn.bijia.app.ai.Guidance
+import cn.bijia.app.ai.NextStep
 import cn.bijia.app.ai.Recheck
 import cn.bijia.app.ai.containsOption
+import cn.bijia.app.platforms
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -22,9 +25,12 @@ internal class DeviceRun(
     private val record:(Offer,ByteArray)->Offer,
     private val settle:suspend ()->Unit = { kotlinx.coroutines.delay(450) }
 ) {
-    suspend fun collect(plan:Plan, targets:List<String>, depth:String):List<Listing> {
-        val items=linkedMapOf<String,Product>()
-        suspend fun visit(platform:String, block:suspend (ShopVisit)->Unit) {
+    private inner class Batch(val plan:Plan, val depth:String) {
+        private val items=linkedMapOf<String,Product>()
+        val listings get()=items.values.map { it.listing }
+        val attempted=mutableSetOf<Recheck>()
+
+        private suspend fun visit(platform:String, block:suspend (ShopVisit)->Unit) {
             checkpoint()
             try {
                 val session=screen()
@@ -33,7 +39,7 @@ internal class DeviceRun(
                     if(withTimeoutOrNull(180_000) { block(shop); true }==null) log("$platform · 采集超时")
                 } finally {
                     withContext(NonCancellable) {
-                        try { session.release() } catch(_:Exception) { log("$platform · 请检查副屏是否已释放") }
+                        try { session.release() } catch(_:Exception) { log("$platform · 未能正常结束本次查价") }
                     }
                 }
             } catch(e:CancellationException) { throw e }
@@ -42,14 +48,14 @@ internal class DeviceRun(
             catch(e:Exception) {
                 currentCoroutineContext().ensureActive()
                 val reason=when(e) {
-                    is java.net.ConnectException -> "无法连接本机服务，请检查端口和授权"
+                    is java.net.ConnectException -> "连接中断，请重试"
                     is IOException -> e.message?.take(90)
                     else -> null
                 }
                 log("$platform · "+(reason ?: "本机采集失败"))
             }
         }
-        for(platform in targets.distinct()) {
+        suspend fun search(platform:String) {
             visit(platform) { shop ->
                 shop.collect(depth) { item,jpeg ->
                     val l=item.listing
@@ -59,10 +65,71 @@ internal class DeviceRun(
                 }
             }
         }
-        val attempted=mutableSetOf<Recheck>()
+
+        suspend fun inspect(r:Recheck) {
+            checkpoint()
+            val item=items.getValue(r.id)
+            val l=item.listing
+            if(attempted.size>=6 || attempted.count { it.id==r.id }>=3 || !attempted.add(r)) return
+            log("${l.platform} · 补查 ${r.option}")
+            visit(l.platform) { shop ->
+                val observation=shop.recheck(item,r.option)
+                val offer=observation.offer ?: fail("没有可核对的选中规格和价格")
+                val recorded=record(offer,observation.evidence)
+                items[r.id]=item.copy(listing=l.copy(offers=l.offers+recorded))
+            }
+        }
+    }
+
+    // Each successful instruction consumes one platform or one of six distinct checks.
+    // Release the shopping window before waiting for the next cloud round trip.
+    suspend fun guided(
+        plan:Plan, targets:List<String>, depth:String,
+        direct:suspend (Plan,Guidance)->String,
+        review:suspend (Plan,List<Listing>)->String,
+        progress:(String)->Unit = {}
+    ):String {
+        val pending=targets.distinct().toMutableList()
+        if(pending.isEmpty() || pending.any { it !in platforms }) fail("请选择支持的商城。")
+        val visited=mutableListOf<String>()
+        val batch=Batch(plan,depth)
+        while(true) {
+            checkpoint()
+            val turn=Guidance(pending,visited.toList(),batch.listings,batch.attempted)
+            if(turn.readyToCompare) break
+            log("GPT 正在根据已查结果安排下一步")
+            val step=turn.resolve(direct(plan,turn))
+            checkpoint()
+            when(step) {
+                is NextStep.Search -> {
+                    progress(step.platform)
+                    log("GPT 指派本机搜索 · ${step.platform}")
+                    batch.search(step.platform)
+                    pending.remove(step.platform)
+                    visited.add(step.platform)
+                }
+                is NextStep.Inspect -> {
+                    val platform=batch.listings.single { it.id==step.check.id }.platform
+                    progress(platform)
+                    log("GPT 指派本机补查 · $platform · ${step.check.option}")
+                    batch.inspect(step.check)
+                }
+                NextStep.Compare -> break
+            }
+        }
+        checkpoint()
+        progress("")
+        if(batch.listings.any { it.offers.isNotEmpty() }) log("GPT 正在核对同款规格和差价")
+        return review(plan,batch.listings).also { checkpoint() }
+    }
+
+    suspend fun collect(plan:Plan, targets:List<String>, depth:String):List<Listing> {
+        val batch=Batch(plan,depth)
+        for(platform in targets.distinct()) batch.search(platform)
+        val attempted=batch.attempted
         repeat(3) {
             checkpoint()
-            val listings=items.values.map { it.listing }
+            val listings=batch.listings
             val remaining=listings.map { l ->
                 val options=l.options.filter { option ->
                     Recheck(l.id,option) !in attempted && l.offers.none { o -> containsOption(o.spec,option) } &&
@@ -79,21 +146,9 @@ internal class DeviceRun(
                 remaining.any { it.id==r.id && r.option in it.options }
             }.take(6-attempted.size)
             if(valid.isEmpty()) return listings
-            for(r in valid) {
-                checkpoint()
-                val item=items.getValue(r.id)
-                val l=item.listing
-                if(attempted.count { it.id==r.id }>=3 || !attempted.add(r)) continue
-                log("${l.platform} · 补查 ${r.option}")
-                visit(l.platform) { shop ->
-                    val observation=shop.recheck(item,r.option)
-                    val offer=observation.offer ?: fail("没有可核对的选中规格和价格")
-                    val recorded=record(offer,observation.evidence)
-                    items[r.id]=item.copy(listing=l.copy(offers=l.offers+recorded))
-                }
-            }
+            for(r in valid) batch.inspect(r)
         }
         checkpoint()
-        return items.values.map { it.listing }
+        return batch.listings
     }
 }

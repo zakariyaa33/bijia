@@ -25,11 +25,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.job
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executor
+import java.util.concurrent.Semaphore
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.resume
 
 private fun Node.bounds() = Rect().also { getBoundsInScreen(it) }
@@ -50,15 +52,17 @@ private fun Widget.blockedAction(): Boolean {
         !allowedTarget(VScreenElement(0, description, 0, 0, false))
 }
 
-private fun Widget.clickTarget(): Widget? {
+private fun Widget.clickTarget(rows: MutableMap<Widget, Boolean>? = null): Widget? {
     if (node.isEditable || blockedAction()) return null
     // A nested label may belong to a clickable row. Don't cross another control or
     // dispatch to an ambiguous container containing a second button or a payment action.
     val row = generateSequence(this) { it.parent }.take(4).firstOrNull { it.node.isClickable } ?: return null
-    if (!row.node.isEnabled || row.node.isEditable || row.blockedAction()) return null
-    if (row.descendants().any { it.node.isEditable || it.blockedAction() ||
-            (it.node.isClickable && !row.search) }) return null
-    return row
+    // Several labels can have the same clickable parent. Cache only while projecting
+    // this one snapshot. Dispatch still checks both old and fresh controls in full.
+    val safe = rows?.get(row) ?: (row.node.isEnabled && !row.node.isEditable && !row.blockedAction() &&
+        row.descendants().none { it.node.isEditable || it.blockedAction() ||
+            (it.node.isClickable && !row.search) }).also { rows?.put(row, it) }
+    return row.takeIf { safe }
 }
 
 internal class ForegroundPage(
@@ -66,8 +70,10 @@ internal class ForegroundPage(
 ) {
     private val height = bounds.height()
     private fun top(w: Widget) = w.node.bounds().centerY() - bounds.top < height * 0.4
+    private val rows = mutableMapOf<Widget, Boolean>()
+    private val onlyTopField = page.items.singleOrNull { it.node.isEditable && top(it) }
     private val submit = page.items.singleOrNull { !it.node.isEditable && it.label in ShopRules.submitSearch &&
-        top(it) && it.clickTarget() != null }?.node?.bounds()
+        top(it) && it.clickTarget(rows) != null }?.node?.bounds()
 
     private fun element(index: Int, w: Widget): VScreenElement? {
         val node = w.node
@@ -79,11 +85,11 @@ internal class ForegroundPage(
         val search = top(w) && (w.search || searchFieldId.containsMatchIn(w.id) ||
             searchFieldId.containsMatchIn(hint))
         if (!editable && w.label.isBlank() && !search) return null
-        val target = if (editable) null else w.clickTarget()
+        val target = if (editable) null else w.clickTarget(rows)
         val label = when {
             editable -> {
                 val besideSubmit = submit != null && rect.centerY() in submit.top..submit.bottom &&
-                    page.items.count { it.node.isEditable && top(it) } == 1
+                    w === onlyTopField
                 if (!node.isEnabled || w.blockedAction() || !top(w) ||
                     !(known || search || besideSubmit)) return null
                 // Some shops clear the hint and description after typing. Only actual text
@@ -117,34 +123,94 @@ internal class ForegroundPage(
     }
 }
 
-/** A single user-initiated visit. It never taps coordinates, sends key events or reads the clipboard. */
-internal class ForegroundScreen(
-    private val owner: ShopService,
-    private val active: (ForegroundScreen) -> Boolean,
-    private val close: (ForegroundScreen) -> Unit
-) : Screen {
-    private lateinit var pkg: String
+/** Opt in only on the very first shop visit of a request started inside this app. */
+internal fun Screen.waitForLauncherOnce(): Screen {
+    check(this is ForegroundScreen)
+    return requireOwnWindow()
+}
+
+// A synchronous accessibility Binder call may outlive coroutine cancellation. Bound
+// abandoned reads as well as the time spent waiting. Never dispatch an action here.
+private val readerSlots = Semaphore(2)
+internal suspend fun <T> readShopWindow(
+    timeoutMs: Long = 6_000L, read: (active: () -> Boolean) -> T
+): T {
+    val result = withTimeoutOrNull(timeoutMs) {
+        suspendCancellableCoroutine<Result<T>> { caller ->
+            Dispatchers.IO.dispatch(EmptyCoroutineContext) {
+                if (!caller.isActive) return@dispatch
+                if (!readerSlots.tryAcquire()) {
+                    caller.resume(Result.failure(ScreenInterrupted("商城无障碍服务仍未响应，已停止核价")))
+                    return@dispatch
+                }
+                val value = try {
+                    runCatching { read { caller.isActive } }
+                } finally {
+                    readerSlots.release()
+                }
+                if (caller.isActive) caller.resume(value)
+            }
+        }
+    } ?: throw ScreenInterrupted("读取商城无障碍页面超时，已停止核价")
+    return result.getOrThrow()
+}
+
+/** A visit has a single immutable window source. The secondary display never borrows foreground focus. */
+internal abstract class NodeScreen : Screen {
+    protected val owner = ShopBridge.begin(this)
+    protected lateinit var pkg: String
+        private set
     private var last: ForegroundPage? = null
     private var field: Widget? = null
     private var query: String? = null
 
-    private suspend fun checkActive() {
+    protected abstract fun root(active: () -> Boolean): Node?
+    protected abstract suspend fun openShop(): String?
+    protected abstract suspend fun goBack(): Boolean
+
+    private suspend fun checkVisit() {
         currentCoroutineContext().ensureActive()
-        if (!active(this)) throw ScreenInterrupted("前台核价已停止，请检查无障碍服务")
-        if (owner.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false ||
-            owner.getSystemService(PowerManager::class.java)?.isInteractive != true)
-            throw ScreenInterrupted("屏幕已关闭或锁定，已停止前台核价")
+        if (!ShopBridge.current(this)) throw ScreenInterrupted("核价已停止，请检查无障碍服务")
     }
 
-    private suspend fun inspect(): ForegroundPage? {
+    protected suspend fun checkActive() {
+        checkVisit()
+        val unlocked = readShopWindow { active ->
+            owner.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false &&
+                active() && owner.getSystemService(PowerManager::class.java)?.isInteractive == true
+        }
+        checkVisit()
+        if (!unlocked)
+            throw ScreenInterrupted("屏幕已关闭或锁定，已停止核价")
+    }
+
+    protected suspend fun readRoot(): Node? {
         checkActive()
-        val job = currentCoroutineContext().job
-        val window = ShopWindow(owner, pkg, "", false) { active(this) && job.isActive }
-        val page = try { window.inspect() } catch (_: NeedsManual) {
-            fail("页面受保护或内容过多，请自行检查商城")
+        val node = readShopWindow { active -> root { active() && ShopBridge.current(this) } }
+        checkVisit()
+        return node
+    }
+
+    private suspend fun inspect(launchingFrom: String? = null): ForegroundPage? {
+        checkActive()
+        val page = readShopWindow { reading ->
+            val active = { reading() && ShopBridge.current(this) }
+            // Inspect the root we actually identified. A second fresh root is still
+            // required after traversing the page and before each action.
+            val first = root(active) ?: return@readShopWindow null
+            if (!active()) return@readShopWindow null
+            val front = first.packageName?.toString()
+            if (front != pkg) {
+                if (front != null && front != launchingFrom) leftShop()
+                return@readShopWindow null
+            }
+            try {
+                ShopWindow(owner, pkg, "", false, { first }, active).inspect()
+            } catch (_: NeedsManual) {
+                fail("页面受保护或内容过多，请自行检查商城")
+            }
         } ?: return null
-        checkActive()
-        val root = owner.rootInActiveWindow ?: return null
+        val root = readRoot() ?: return null
         if (root.packageName?.toString() != pkg || root.windowId != page.windowId) return null
         if (ShopRules.terminal(page.text) || page.stage == "购物车") fail("遇到交易页面，已停止操作")
         val bounds = root.bounds()
@@ -152,35 +218,31 @@ internal class ForegroundScreen(
         return ForegroundPage(page, bounds, pkg, field, query != null)
     }
 
-    override suspend fun launch(pkg: String): VScreenFrame = withContext(Dispatchers.IO) {
-        require(pkg in ShopRules.packages.values && !this@ForegroundScreen::pkg.isInitialized)
-        this@ForegroundScreen.pkg = pkg
+    protected fun hasLaunched() = this::pkg.isInitialized
+
+    final override suspend fun launch(pkg: String): VScreenFrame = withContext(Dispatchers.IO) {
+        require(pkg in ShopRules.packages.values && !hasLaunched())
+        this@NodeScreen.pkg = pkg
         checkActive()
-        val from = owner.rootInActiveWindow?.packageName?.toString() ?: leftShop()
-        if (from != owner.packageName && from !in ShopRules.packages.values) leftShop()
-        if (from != pkg && !owner.bringForward(pkg)) fail("无法打开商城，请检查是否安装在同一用户空间")
-        awaitPage(from)
+        awaitPage(openShop(), launching = true)
     }
 
-    private fun leftShop(): Nothing = throw ScreenInterrupted("已离开目标商城，前台核价已停止")
+    protected open fun leftShop(): Nothing = throw ScreenInterrupted("已离开目标商城，核价已停止")
 
-    private suspend fun awaitPage(launchingFrom: String? = null): VScreenFrame {
+    private suspend fun awaitPage(launchingFrom: String? = null, launching: Boolean = false): VScreenFrame {
         last = null
-        val result = withTimeoutOrNull(if (launchingFrom == null) 3_000L else 12_000L) {
+        val result = withTimeoutOrNull(if (launching) 12_000L else 3_000L) {
             var current: ForegroundPage?
             do {
-                checkActive()
-                val front = owner.rootInActiveWindow?.packageName?.toString()
-                if (front != null && front != pkg && front != launchingFrom) leftShop()
-                current = if (front == pkg) inspect() else null
+                current = inspect(launchingFrom)
                 if (current == null) delay(180)
             } while (current == null)
             current
         }
         if (result == null) {
-            checkActive()
-            if (owner.rootInActiveWindow?.packageName?.toString() != pkg) leftShop()
-            fail("读取商城页面超时")
+            checkVisit()
+            // Do not repeat the same potentially blocked IPC outside the deadline.
+            throw ScreenInterrupted("等待商城无障碍页面超时，已停止核价")
         }
         last = result
         return result.frame
@@ -203,8 +265,7 @@ internal class ForegroundScreen(
         }
 
     private suspend fun verifyWindow(page: ForegroundPage) {
-        checkActive()
-        val root = owner.rootInActiveWindow ?: leftShop()
+        val root = readRoot() ?: leftShop()
         if (root.packageName?.toString() != pkg) leftShop()
         if (root.windowId != page.page.windowId || root.bounds() != page.bounds) changed()
     }
@@ -218,13 +279,15 @@ internal class ForegroundScreen(
         val description = node.contentDescription?.toString()
         val hint = node.hintText?.toString()
         verifyWindow(now)
-        if (!node.refresh() || node.isPassword || !node.isEnabled || !node.isVisibleToUser ||
+        val refreshed = readShopWindow { active -> active() && ShopBridge.current(this) && node.refresh() }
+        if (!refreshed || node.isPassword || !node.isEnabled || !node.isVisibleToUser ||
             node.packageName?.toString() != pkg || node.windowId != now.page.windowId ||
             node.viewIdResourceName.orEmpty().substringAfterLast('/') != widget.id || node.bounds() != before ||
             node.isFocused != focused || node.isEditable != editable || node.text?.toString() != text ||
             node.contentDescription?.toString() != description || node.hintText?.toString() != hint) changed()
         if (action == Node.ACTION_CLICK && !node.isClickable) changed()
         verifyWindow(now)
+        checkVisit()
         return node.performAction(action, args)
     }
 
@@ -280,11 +343,11 @@ internal class ForegroundScreen(
     override suspend fun back() = act { _, now ->
         if (now.page.stage !in setOf("商品详情", "规格选择", "当前页面")) changed()
         verifyWindow(now)
-        owner.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+        goBack()
     }
 
     override suspend fun release() {
-        close(this)
+        ShopBridge.finish(this)
         last = null
         field = null
         query = null
@@ -304,7 +367,7 @@ internal class ForegroundScreen(
         if (!stable()) return@withContext frame
         val window = prior.page.windowId
         val jpeg = try {
-            if (Build.VERSION.SDK_INT >= 34) screenshot(window) else exclusiveScreenshot(window)
+            captureWindow(window)
         } catch (e: CancellationException) {
             throw e
         } catch (_: RuntimeException) {
@@ -315,33 +378,14 @@ internal class ForegroundScreen(
         if (jpeg == null || !stable()) frame else frame.copy(jpeg = jpeg)
     }
 
-    // Android 11–13 has no window screenshot API. Refuse a display shared with an IME,
-    // system overlay, PiP or another application, even when the target is focused.
-    private suspend fun exclusiveScreenshot(window: Int): ByteArray? {
-        val info = owner.serviceInfo ?: return null
-        val original = info.flags
-        val flag = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
-        fun exclusive(): Boolean {
-            val manager = owner.getSystemService(WindowManager::class.java) ?: return false
-            val insets = manager.currentWindowMetrics.windowInsets
-            if (insets.isVisible(WindowInsets.Type.statusBars()) || insets.isVisible(WindowInsets.Type.navigationBars()) ||
-                insets.isVisible(WindowInsets.Type.ime())) return false
-            val only = owner.windows.singleOrNull() ?: return false
-            return only.id == window && only.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
-                only.isActive && only.isFocused && !only.isInPictureInPictureMode &&
-                Rect().also { only.getBoundsInScreen(it) } == manager.maximumWindowMetrics.bounds &&
-                only.root?.packageName?.toString() == pkg
-        }
-        return try {
-            if (original and flag == 0) owner.serviceInfo = info.apply { flags = original or flag }
-            if (!exclusive()) return null
-            screenshot(window)?.takeIf { exclusive() }
-        } finally {
-            if (original and flag == 0) owner.serviceInfo = info.apply { flags = original }
-        }
+    protected open suspend fun captureWindow(window: Int): ByteArray? {
+        if (Build.VERSION.SDK_INT < 34) return null
+        return screenshot { executor, callback -> owner.takeScreenshotOfWindow(window, executor, callback) }
     }
 
-    private suspend fun screenshot(window: Int): ByteArray? = withTimeoutOrNull(3_000) {
+    protected suspend fun screenshot(
+        request: (Executor, AccessibilityService.TakeScreenshotCallback) -> Unit
+    ): ByteArray? = withTimeoutOrNull(3_000) {
         checkActive()
         suspendCancellableCoroutine<ByteArray?> { continuation ->
             val callback = object : AccessibilityService.TakeScreenshotCallback {
@@ -352,7 +396,7 @@ internal class ForegroundScreen(
                 override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
                     val jpeg = runCatching {
                         result.hardwareBuffer.use { buffer ->
-                            if (!active(this@ForegroundScreen) || !continuation.isActive) return@use null
+                            if (!ShopBridge.current(this@NodeScreen) || !continuation.isActive) return@use null
                             val bitmap = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace) ?: return@use null
                             try {
                                 val image = bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return@use null
@@ -366,9 +410,81 @@ internal class ForegroundScreen(
                     if (continuation.isActive) continuation.resume(jpeg)
                 }
             }
-            val executor = java.util.concurrent.Executor { task -> Dispatchers.Default.dispatch(continuation.context, task) }
-            if (Build.VERSION.SDK_INT >= 34) owner.takeScreenshotOfWindow(window, executor, callback)
-            else owner.takeScreenshot(Display.DEFAULT_DISPLAY, executor, callback)
+            request(Executor { task -> Dispatchers.Default.dispatch(continuation.context, task) }, callback)
         }
     }
+}
+
+internal class ForegroundScreen : NodeScreen() {
+    private var firstVisit = false
+
+    internal fun requireOwnWindow() = apply {
+        check(!hasLaunched())
+        firstVisit = true
+    }
+
+    override fun root(active: () -> Boolean): Node? = if (active()) owner.rootInActiveWindow else null
+
+    // The activity may resume before accessibility switches away from Android Settings.
+    // Look at package names only. A different app (even a shop) ends this handoff.
+    private suspend fun awaitOwnWindow() {
+        val ready = withTimeoutOrNull(1_000L) {
+            while (true) {
+                when (readRoot()?.packageName?.toString()) {
+                    owner.packageName -> break
+                    null, "com.android.settings" -> delay(80)
+                    else -> leftShop()
+                }
+            }
+            true
+        }
+        if (ready != true) {
+            checkActive()
+            throw ScreenInterrupted("拾价窗口尚未就绪，请返回拾价后重试")
+        }
+    }
+
+    override suspend fun openShop(): String {
+        if (firstVisit) awaitOwnWindow()
+        val from = readRoot()?.packageName?.toString() ?: leftShop()
+        if (from != owner.packageName && (firstVisit || from !in ShopRules.packages.values)) leftShop()
+        if (from != pkg && !owner.bringForward(pkg)) fail("无法打开商城，请检查是否安装在同一用户空间")
+        return from
+    }
+
+    override suspend fun goBack() = owner.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+
+    // Android 11–13 has no window screenshot API. Refuse a display shared with an IME,
+    // system overlay, PiP or another application, even when the target is focused.
+    override suspend fun captureWindow(window: Int): ByteArray? {
+        if (Build.VERSION.SDK_INT >= 34) return super.captureWindow(window)
+        val info = owner.serviceInfo ?: return null
+        val original = info.flags
+        val flag = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+        suspend fun exclusive(): Boolean = readShopWindow { active ->
+            val manager = owner.getSystemService(WindowManager::class.java) ?: return@readShopWindow false
+            val insets = manager.currentWindowMetrics.windowInsets
+            if (insets.isVisible(WindowInsets.Type.statusBars()) || insets.isVisible(WindowInsets.Type.navigationBars()) ||
+                insets.isVisible(WindowInsets.Type.ime()) || !active()) return@readShopWindow false
+            val windows = owner.windows
+            try {
+                val only = windows.singleOrNull() ?: return@readShopWindow false
+                only.id == window && only.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    only.isActive && only.isFocused && !only.isInPictureInPictureMode &&
+                    Rect().also { only.getBoundsInScreen(it) } == manager.maximumWindowMetrics.bounds &&
+                    active() && ShopBridge.current(this) && only.root?.packageName?.toString() == pkg
+            } finally {
+                windows.forEach { it.recycle() }
+            }
+        }
+        return try {
+            if (original and flag == 0) owner.serviceInfo = info.apply { flags = original or flag }
+            if (!exclusive()) return null
+            screenshot { executor, callback -> owner.takeScreenshot(Display.DEFAULT_DISPLAY, executor, callback) }
+                ?.takeIf { exclusive() }
+        } finally {
+            if (original and flag == 0) owner.serviceInfo = info.apply { flags = original }
+        }
+    }
+
 }

@@ -11,6 +11,15 @@ import cn.bijia.app.ai.OpenAi
 import cn.bijia.app.device.*
 import cn.bijia.app.offline.*
 import cn.bijia.app.shop.ShopBridge
+import cn.bijia.app.shop.MallDisplayScreen
+import cn.bijia.app.display.DisplaySession
+import cn.bijia.app.display.BuiltInLink
+import cn.bijia.app.display.LinkIdentity
+import cn.bijia.app.display.PairingReply
+import cn.bijia.app.display.PairingProgress
+import cn.bijia.app.display.PairResult
+import cn.bijia.app.display.validPairCode
+import cn.bijia.app.ai.reviewable
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -25,38 +34,54 @@ data class Access(val token:String="", val model:String=defaultModel, val endpoi
     fun client() = OpenAi(token, model, endpoint)
     override fun toString() = "Access(redacted)"
 }
-enum class Mode { Idle, Planning, Web, Device, Side, Local, Download, Answer, Review }
-enum class Panel { None, Models, LocalPermission, Settings, Permission, Fresh, Manual, Evidence, Progress, Detail, Verify }
+enum class Mode { Idle, Planning, Device, Download, Answer, Review }
+enum class Panel { None, Models, LocalPermission, Settings, Cloud, Fresh, Manual, Evidence, Progress, Detail, Verify }
 
-class Agent internal constructor(app:Application, internal val modelStore:ModelStore):AndroidViewModel(app) {
+class Agent internal constructor(app:Application, internal val modelStore:ModelStore,
+    private val displayProbe:(Application)->DisplayStatus = ::displayAccess):AndroidViewModel(app) {
     constructor(app:Application):this(app,ModelStore(app))
     private val prefs = app.getSharedPreferences("preferences",0)
-    var access by mutableStateOf(Access(model=prefs.getString("model", defaultModel) ?: defaultModel,
+    private val link=BuiltInLink(app) { refreshDisplayStatus() }
+    private var connectionJob:Job?=null
+    private var linkIdle:Job?=null
+    private var pairedIdentity by mutableStateOf(LinkIdentity.paired(prefs))
+    private var builtInRestricted=false
+    internal val hasPairing get()=pairedIdentity!=null
+    internal var displayMessage by mutableStateOf("")
+        private set
+    internal var displayStatus by mutableStateOf(probeDisplay())
+        private set
+    private val displayEvents = DisplayAccess(::refreshDisplayStatus)
+    internal var savedAccess by mutableStateOf(Access(model=prefs.getString("model", defaultModel) ?: defaultModel,
         endpoint=prefs.getString("endpoint",defaultEndpoint) ?: defaultEndpoint))
         private set
+    // Older records may contain unrelated localhost service credentials.
+    // Only the GPT connection is ever used for a request.
+    val access:Access get() = savedAccess.copy(device=null)
     private val credentials=CredentialStore(app)
     private fun installedPacks()=modelPacks.filter { modelStore.bundled(it) || modelStore.installed(it) }.map { it.id }.toSet()
     internal var availablePacks by mutableStateOf(installedPacks())
         private set
+    private val initialPack=prefs.getString("local_pack",null)
     internal var selectedPack by mutableStateOf(
-        modelPacks.firstOrNull { it.id==prefs.getString("local_pack",null) && it.id in availablePacks } ?: modelPacks.first())
+        modelPacks.firstOrNull { it.id==initialPack && it.id in availablePacks } ?: modelPacks.first())
         private set
-    private var useBuiltIn by mutableStateOf(prefs.contains("local_pack"))
-    internal val localMode get() = useBuiltIn || access.token.isBlank()
     internal var downloadPack by mutableStateOf<ModelPack?>(null)
         private set
     internal var downloadProgress by mutableFloatStateOf(0f)
         private set
-    private var afterPermission:List<String>?=null
+    private sealed interface PendingAction {
+        data class Send(val text:String,val picture:ByteArray?):PendingAction
+        data class Verify(val targets:List<String>):PendingAction
+    }
+    private var afterPermission by mutableStateOf<PendingAction?>(null)
+    internal val sendAfterSave get() = afterPermission!=null
     var credentialsBusy by mutableStateOf(false)
         private set
     var savedConnection by mutableStateOf(credentials.exists())
         private set
     var credentialError by mutableStateOf("")
         private set
-    var useDevice by mutableStateOf(prefs.getBoolean("foreground",false))
-        private set
-    var extras by mutableStateOf(false)
     var depth by mutableStateOf("智能")
     var lines = mutableStateListOf<Line>()
     val steps = mutableStateListOf<Step>()
@@ -87,7 +112,7 @@ class Agent internal constructor(app:Application, internal val modelStore:ModelS
     private val shots = linkedMapOf<String, ByteArray>()
     private val gate = Mutex()
     private var work: Job? = null
-    private var testedModel:DeviceConfig? = null
+    private var afterRelease:Job? = null
     private var photo: Job? = null
     private val busy get() = mode != Mode.Idle
 
@@ -98,26 +123,18 @@ class Agent internal constructor(app:Application, internal val modelStore:ModelS
                 try {
                     val restored=withContext(Dispatchers.IO) { credentials.restore() }
                     if(restored!=null) {
-                        access=restored
-                        if(restored.device!=null) foreground(false)
+                        savedAccess=restored
                     } else savedConnection=false
                 } catch(e:CancellationException) { throw e }
                 catch(_:Exception) {
-                    credentialError="无法解密已保存的凭据。请重新填写，或清除后重试。"
-                    notice=credentialError
+                    credentialError="无法读取已保存的 GPT 连接，请重新设置。"
                 } finally { credentialsBusy=false }
-            }
-        }
-        ShopBridge.onControl = { action ->
-            when(action) {
-                "pause", "back" -> pause()
-                "resume" -> resume()
-                "stop" -> stop()
             }
         }
     }
 
     fun configure(next:Access,sendAfterSave:Boolean) {
+        require(next.device==null) { "请仅设置 GPT 连接。" }
         if(credentialsBusy || busy) return
         credentialsBusy=true
         credentialError=""
@@ -128,14 +145,11 @@ class Agent internal constructor(app:Application, internal val modelStore:ModelS
                     // Older releases stored only the endpoint and model in preferences.
                     prefs.edit().remove("endpoint").remove("model").apply()
                 }
-                if(access.endpoint!=next.endpoint || next.device!=null) foreground(false)
-                if(next.device!=testedModel) testedModel=null
-                prefs.edit().remove("local_pack").apply()
-                useBuiltIn=false
-                access=next
+                savedAccess=next
                 savedConnection=true
                 panel=Panel.None
-                if(sendAfterSave) send() else notice="连接凭据已在本机加密保存"
+                credentialsBusy=false
+                if(sendAfterSave) resumePending() else notice="连接凭据已在本机加密保存"
             } catch(e:CancellationException) { throw e }
             catch(_:Exception) {
                 savedConnection=credentials.exists()
@@ -160,21 +174,164 @@ class Agent internal constructor(app:Application, internal val modelStore:ModelS
                 savedConnection=credentials.exists()
                 credentialError=if(savedConnection) "清除失败，请重试。" else "凭据文件已删除，系统密钥清理未完成。"
             } finally {
-                testedModel=null
-                access=access.copy(token="",device=null)
+                savedAccess=savedAccess.copy(token="",device=null)
                 credentialsBusy=false
             }
         }
     }
 
-    fun foreground(on:Boolean) {
-        if(on && access.device!=null) return
-        useDevice = on
-        prefs.edit().putBoolean("foreground",on).apply()
-        if(!on) {
-            extras=false
-            if (mode==Mode.Device) stop()
+    private fun probeDisplay():DisplayStatus {
+        if(connectionJob?.isActive==true) return DisplayStatus.Connecting
+        if(link.connected) return DisplayStatus.BuiltIn
+        val other=displayProbe(getApplication())
+        if(other==DisplayStatus.Unsupported || other==DisplayStatus.Ready) return other
+        if(builtInRestricted || other==DisplayStatus.Restricted) return DisplayStatus.Restricted
+        return if(hasPairing) DisplayStatus.Paired else other
+    }
+
+    internal fun refreshDisplayStatus() {
+        val previous=displayStatus
+        displayStatus=probeDisplay()
+        if(mode==Mode.Device && (!displayStatus.usable || displayStatus!=previous)) {
+            stop()
+            notice="副屏权限已断开，本轮已停止。"
         }
+    }
+
+    internal fun openWirelessSettings(activity:android.app.Activity,split:Boolean=false) {
+        if(panel!=Panel.LocalPermission || busy || connectionJob?.isActive==true) return
+        displayMessage=""
+        if(hasPairing || split) PairingReply.cancel(getApplication())
+        else if(!PairingReply.show(activity.applicationContext) { pairDisplay(it,fromReply=true) }) {
+            displayMessage="配对通知未发出。请开启通知，或选择分屏打开设置。"
+            return
+        }
+        if(!PairingReply.openSettings(activity,split))
+            displayMessage="请从手机设置进入开发者选项，打开无线调试。"
+    }
+
+    internal fun pairDisplay(code:String,fromReply:Boolean=false) {
+        if(panel!=Panel.LocalPermission || busy || connectionJob?.isActive==true) return
+        if(!validPairCode(code)) {
+            displayMessage="配对码应为 6 位数字，请重新输入。"
+            if(fromReply) PairingReply.feedback(getApplication(),"请回到拾价重新配对",displayMessage)
+            return
+        }
+        startLink(code,fromReply)
+    }
+    internal fun reconnectDisplay() = startLink(null)
+
+    internal fun retryDisplayProbe() {
+        if(builtInRestricted && hasPairing) reconnectDisplay() else refreshDisplayStatus()
+    }
+
+    private fun startLink(code:String?,fromReply:Boolean=false) {
+        if(panel!=Panel.LocalPermission || busy || connectionJob?.isActive==true) return
+        if((code==null)!=hasPairing) return
+        builtInRestricted=false
+        link.disconnect()
+        PairingReply.cancel(getApplication())
+        linkIdle?.cancel()
+        displayStatus=DisplayStatus.Connecting
+        displayMessage=if(code!=null) "正在与这台手机配对。" else "正在恢复本机连接。"
+        if(fromReply) {
+            PairingReply.feedback(getApplication(),"拾价正在配对","请保持系统配对窗口打开，等待结果。",finished=false)
+            PairingProgress.begin(getApplication())
+        }
+        connectionJob=viewModelScope.launch {
+            var result:DisplayStatus?=null
+            try {
+                if(code!=null) {
+                    val pairing=link.pair(code)
+                    if(pairing!=PairResult.Paired) {
+                        displayMessage=pairing.message
+                        return@launch
+                    }
+                    LinkIdentity.rememberPairing(prefs)
+                    pairedIdentity=LinkIdentity.Current
+                    displayMessage="已配对，正在检查独立副屏。"
+                    if(fromReply) PairingReply.feedback(getApplication(),"拾价已配对","正在检查独立副屏。",finished=false)
+                }
+                when(link.connect(checkNotNull(pairedIdentity))) {
+                    1 -> {
+                        displayMessage=""
+                        result=DisplayStatus.BuiltIn
+                        linkIdle=viewModelScope.launch {
+                            delay(180_000)
+                            while(mode==Mode.Device || mode==Mode.Planning) delay(1500)
+                            link.disconnect()
+                            refreshDisplayStatus()
+                        }
+                    }
+                    -1 -> {
+                        builtInRestricted=true
+                        displayMessage="系统拒绝创建独立副屏，请检查设备限制。"
+                        result=DisplayStatus.Restricted
+                    }
+                    -2 -> displayMessage="配对成功，但系统未能启动副屏。请检查系统的副屏限制。"
+                    -3 -> displayMessage="已保存配对，未发现无线调试服务。请确认 Wi-Fi 和无线调试已开启，再点「重新连接」。"
+                    -4 -> displayMessage="无法读取本机配对凭据。请解锁手机重试，仍失败时再忘记配对。"
+                    -5 -> displayMessage="系统要求重新授权。请忘记配对后重新获取配对码。"
+                    -6 -> displayMessage=if(pairedIdentity==LinkIdentity.Legacy)
+                        "旧配对凭据无法完成安全连接。请点「断开并忘记配对」，再用新码配对。"
+                        else "已配对，但重连时加密握手失败（C1）。请保持无线调试开启，稍后重连。"
+                    else -> displayMessage="未连上本机。请检查无线调试是否开启。若已在系统移除配对，请先忘记配对再重新连接。"
+                }
+            } catch(e:CancellationException) { throw e }
+            catch(e:ScreenInterrupted) { displayMessage=e.message ?: "本机连接已断开。" }
+            catch(_:Exception) { displayMessage="本机连接未完成，请确认已开启无线调试后再试。" }
+            finally {
+                if(fromReply) PairingProgress.finish()
+                if(result!=DisplayStatus.BuiltIn) link.disconnect()
+                connectionJob=null
+                displayStatus=result ?: probeDisplay()
+                if(fromReply && isActive && panel==Panel.LocalPermission) {
+                    if(result==DisplayStatus.BuiltIn)
+                        PairingReply.feedback(getApplication(),"拾价副屏已连接","点此返回拾价继续。")
+                    else PairingReply.feedback(getApplication(),
+                        if(hasPairing) "拾价已配对，副屏未连接" else "拾价配对未完成",displayMessage)
+                }
+            }
+        }
+    }
+
+    internal fun forgetDisplay() {
+        if(busy || connectionJob?.isActive==true) return
+        afterPermission=null
+        linkIdle?.cancel()
+        PairingReply.cancel(getApplication())
+        link.disconnect()
+        displayStatus=DisplayStatus.Connecting
+        connectionJob=viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { LinkIdentity.forget(prefs) }
+                pairedIdentity=null
+                builtInRestricted=false
+                displayMessage="本机记录已清除。可在无线调试中移除 Shijia，撤销系统配对。"
+            } catch(e:CancellationException) { throw e }
+            catch(_:Exception) { displayMessage="本机记录清除失败，请在无线调试中撤销配对。" }
+            finally { connectionJob=null; refreshDisplayStatus() }
+        }
+    }
+
+    internal fun requestDisplayAccess() {
+        refreshDisplayStatus()
+        if(displayStatus!=DisplayStatus.Denied) return
+        try { displayEvents.request() }
+        catch(_:RuntimeException) { notice="无法获取副屏权限，请在 Shizuku 中检查拾价的授权。" }
+    }
+
+    internal fun showPermissions() {
+        afterPermission=null
+        refreshDisplayStatus()
+        panel=Panel.LocalPermission
+    }
+
+    internal fun dismissPermissions() {
+        PairingReply.cancel(getApplication())
+        connectionJob?.cancel()
+        afterPermission=null
+        panel=Panel.None
     }
 
     fun pick(uri:Uri) {
@@ -229,23 +386,19 @@ class Agent internal constructor(app:Application, internal val modelStore:ModelS
     fun pause() {
         if (!busy || paused) return
         paused=true
-        if(mode==Mode.Device) ShopBridge.pause()
     }
     fun resume() {
         if (!paused) return
         paused=false
-        if(mode==Mode.Device) ShopBridge.resume()
     }
     private suspend fun checkpoint() {
         currentCoroutineContext().ensureActive()
         while(paused) delay(150)
     }
     private fun abort() {
+        afterRelease?.cancel()
+        afterRelease=null
         work?.cancel()
-        if(mode==Mode.Device) {
-            ShopBridge.cancel()
-            ShopBridge.returnToApp()
-        }
         mode=Mode.Idle
         paused=false
         activePlatform=""
@@ -260,7 +413,7 @@ class Agent internal constructor(app:Application, internal val modelStore:ModelS
         }
         abort()
         log("任务已停止")
-        lines.add(Line("已停止。已找到的报价仍可查看，已领取的券或购物车变化请在商城内核对。"))
+        lines.add(Line("已停止。已找到的报价仍可查看。"))
         if(offers.isNotEmpty()) reportAfter=lines.lastIndex
     }
     fun clear() {
@@ -270,7 +423,7 @@ class Agent internal constructor(app:Application, internal val modelStore:ModelS
         reportSpec=""
         image=null; inputImage=null; selected=null; draft=""; panel=Panel.None
         reportAfter=-1; lastFailed=false; lastInput=null; current=""; exhausted=false
-        seeingReport=false; extras=false; notice=""
+        seeingReport=false; afterPermission=null; notice=""
     }
     private fun runTask(initial:Mode, side:Boolean=false, block:suspend ()->Unit) {
         abort()
@@ -290,13 +443,15 @@ class Agent internal constructor(app:Application, internal val modelStore:ModelS
             } catch (e:CancellationException) { throw e }
             catch(e:Exception) {
                 if(isActive) {
-                    val msg = e.message?.takeUnless(::containsSecret)?.take(190) ?: "连接失败，请核对网络和 AI 设置。"
+                    val msg = e.message?.takeUnless(::containsSecret)?.take(190)
+                        ?: "这次没能完成操作，请核对网络和授权后重试。"
                     if(initial==Mode.Download) {
                         notice=msg
                         return@launch
                     }
                     lines.add(Line(msg))
                     log(msg)
+                    if(offers.isNotEmpty()) reportAfter=lines.lastIndex
                     lastFailed=true
                 }
             } finally {
@@ -312,19 +467,18 @@ class Agent internal constructor(app:Application, internal val modelStore:ModelS
 
     private fun containsSecret(text:String):Boolean =
         Regex("""\bsk-[A-Za-z0-9_-]{15,}""").containsMatchIn(text) || screenTokenPattern.containsMatchIn(text) ||
-            listOfNotNull(access.token,access.device?.cpmToken,access.device?.screenToken)
+            listOfNotNull(savedAccess.token,savedAccess.device?.cpmToken,savedAccess.device?.screenToken)
                 .any { it.isNotEmpty() && (text.trim()==it || it.length>=8 && text.contains(it)) }
 
     private fun selectPack(pack:ModelPack) {
         selectedPack=pack
-        useBuiltIn=true
         prefs.edit().putString("local_pack",pack.id).apply()
         panel=Panel.None
         notice="已切换到 ${pack.title}"
     }
 
     internal fun usePack(pack:ModelPack) {
-        if(busy || pack !in modelPacks) return
+        if(busy || credentialsBusy || pack !in modelPacks) return
         notice=""
         if(pack.id in availablePacks) {
             selectPack(pack)
@@ -351,44 +505,84 @@ class Agent internal constructor(app:Application, internal val modelStore:ModelS
             availablePacks=installedPacks()
             if(selectedPack==pack) {
                 selectedPack=modelPacks.first()
-                if(useBuiltIn) prefs.edit().putString("local_pack",selectedPack.id).apply()
+                prefs.edit().putString("local_pack",selectedPack.id).apply()
             }
             notice="已删除 ${pack.title}"
         } catch(e:IOException) { notice=e.message.orEmpty() }
     }
 
-    private fun localReady(targets:List<String>?):Boolean {
-        if(selectedPack.id !in availablePacks) { panel=Panel.Models; return false }
-        if(access.device==null && !ShopBridge.connected.value) {
-            afterPermission=targets
+    private fun ready(action:PendingAction):Boolean {
+        refreshDisplayStatus()
+        if(displayStatus==DisplayStatus.Unsupported || displayStatus==DisplayStatus.Restricted) {
+            afterPermission=null
             panel=Panel.LocalPermission
             return false
         }
+        if(access.token.isBlank()) {
+            afterPermission=action
+            panel=Panel.Cloud
+            return false
+        }
+        if(selectedPack.id !in availablePacks) { panel=Panel.Models; return false }
+        if(!displayStatus.usable || !ShopBridge.connected.value) {
+            afterPermission=action
+            panel=Panel.LocalPermission
+            if(displayStatus==DisplayStatus.Paired) reconnectDisplay()
+            return false
+        }
+        afterPermission=null
+        panel=Panel.None
         return true
     }
 
     internal fun resumeAfterPermission() {
-        if(panel!=Panel.LocalPermission || !ShopBridge.connected.value || busy) return
-        panel=Panel.None
-        val which=afterPermission
-        afterPermission=null
-        if(which==null) send() else verify(which)
+        if(panel!=Panel.LocalPermission || !ShopBridge.connected.value ||
+            !displayStatus.usable || busy) return
+        resumePending()
+    }
+
+    private fun resumePending() {
+        val next=afterPermission ?: return
+        dismissPermissions()
+        dispatchPending(next)
+    }
+
+    private fun dispatchPending(next:PendingAction) {
+        when(next) {
+            is PendingAction.Send -> if(next.text==draft && next.picture===image) send()
+            is PendingAction.Verify -> verify(next.targets)
+        }
+    }
+
+    // A cancelled visit still owns the display until its non-cancellable cleanup finishes.
+    // Re-check permissions only after that job has dropped its connection.
+    private fun awaitingRelease(next:PendingAction):Boolean {
+        val old=work?.takeUnless { it.isCompleted } ?: return false
+        afterRelease?.cancel()
+        val from=panel
+        afterRelease=viewModelScope.launch {
+            old.join()
+            afterRelease=null
+            if(!busy && panel==from) dispatchPending(next)
+        }
+        return true
     }
 
     fun send() {
-        if (mode==Mode.Download || busyImage || (draft.isBlank() && image==null)) return
+        if (credentialsBusy || mode==Mode.Download || busyImage || (draft.isBlank() && image==null)) return
         if (containsSecret(draft)) {
-            notice="请把密钥填入连接设置，勿通过聊天发送。"
+            notice="请勿在聊天中发送密钥。"
             return
         }
-        if(localMode && !localReady(null)) return
-        val pic=image
-        val text=draft.trim().ifBlank { "请识别这张图里的商品，确认规格并比价。" }
-        draft=""; image=null
         if(busy) {
             abort()
             lines.add(Line("原任务已停止，将按新条件重新检查。"))
         }
+        val next=PendingAction.Send(draft,image)
+        if(awaitingRelease(next) || !ready(next)) return
+        val pic=image
+        val text=draft.trim().ifBlank { "请识别这张图里的商品，确认规格并比价。" }
+        draft=""; image=null
         seeingReport=false
         val item = Line(text,true,keep(pic))
         lines.add(item)
@@ -396,22 +590,16 @@ class Agent internal constructor(app:Application, internal val modelStore:ModelS
         if (pic!=null || pending==null) inputImage=pic
         val previousPlan=pending ?: plan
         val previousResult=offers
-        val device=access.device
-        if(localMode) {
-            val question=if(pic!=null && text=="请识别这张图里的商品，确认规格并比价。") "" else text
-            runLocal(question,pic,platforms.keys.toList(),null)
-            return
-        }
-        runTask(Mode.Planning,side=device!=null) {
+        runTask(Mode.Planning,side=true) {
             val ai=access.client()
             log(if(inputImage!=null)"正在识别商品和规格" else "正在理解你的要求")
             val context = if(previousPlan!=null) "已有需求 "+previousPlan+"，已有报价 "+previousResult.size+" 条。\n" else ""
             val h=context+history()
-            val next=ai.plan(h,inputImage,compareVariants=device!=null)
+            val next=ai.plan(h,inputImage,compareVariants=true)
             checkpoint()
             if (next.intent=="answer" && previousResult.isNotEmpty()) {
                 mode=Mode.Answer; log("正在核对报告与优惠条件")
-                val reply=ai.answer(h, previousResult)
+                val reply=ai.answer(h, previousResult.mapNotNull { it.reviewable() })
                 checkpoint()
                 lines.add(Line(reply)); return@runTask
             }
@@ -435,40 +623,15 @@ class Agent internal constructor(app:Application, internal val modelStore:ModelS
                 }
             }
             inputImage=null
-            if(device!=null) {
-                collectOnDevice(device,ai,next,platforms.keys.toList())
-                return@runTask
-            }
-            mode=Mode.Web; completed=0; total=platforms.size
-            log("检索淘宝、京东、拼多多公开报价")
-            coroutineScope {
-                platforms.keys.map { platform ->
-                    launch {
-                        attempt(platform) {
-                            checkpoint()
-                            val items=ai.search(next,platform,activeDepth)
-                            checkpoint()
-                            offers=mergeOffers(offers,items.map { it.copy(verified=false) })
-                            log(platform+" · "+if(items.isEmpty()) "未找到有来源的公开报价" else "找到 ${items.size} 条公开报价")
-                        }
-                        completed++
-                    }
-                }.joinAll()
-            }
-            checkpoint()
-            // Public listings never prove a signed-in subtotal, even with an advertised coupon.
-            val missing=platforms.keys.filter { platform -> offers.none { it.platform==platform && it.verified } }
-            if(useDevice && ShopBridge.connected.value && missing.isNotEmpty()) {
-                scan(ai,next,missing)
-            } else if (missing.isNotEmpty()) log("个人结算价尚未核对，可开启前台核价")
-            summarize()
+            runGuided(ai,next,platforms.keys.toList())
         }
     }
+
     fun supplement() {
         val p=plan ?: return
         val pic=image ?: return
         if (busy) return
-        if(access.token.isBlank()) { panel=Panel.Settings; return }
+        if(access.token.isBlank()) { panel=Panel.Cloud; return }
         val ref=keep(pic)
         lines.add(Line("补充同款报价",true,ref))
         image=null; seeingReport=false
@@ -502,185 +665,67 @@ class Agent internal constructor(app:Application, internal val modelStore:ModelS
     }
     fun verify(which:List<String>) {
         val p=plan?.takeIf { it.query.isNotBlank() && it.question.isEmpty() } ?: return
-        if(localMode) {
-            if(!busy && localReady(which)) runLocal("",null,which,p)
-            return
-        }
-        if(access.token.isBlank()) { panel=Panel.Settings; return }
-        access.device?.let { config ->
-            panel=Panel.None; seeingReport=false
-            runTask(Mode.Side,side=true) {
-                activeDepth=if(depth=="智能") p.depth else depth
-                collectOnDevice(config,access.client(),p,which)
-            }
-            return
-        }
-        if(!useDevice || !ShopBridge.connected.value) { panel=Panel.Permission; return }
-        panel=Panel.None; seeingReport=false
-        runTask(Mode.Device) {
+        val targets=which.distinct().filter { it in platforms }
+        val next=PendingAction.Verify(targets)
+        if(busy || credentialsBusy || targets.isEmpty() || awaitingRelease(next) || !ready(next)) return
+        seeingReport=false
+        runTask(Mode.Device,side=true) {
             activeDepth=if(depth=="智能") p.depth else depth
-            scan(access.client(),p,which)
-            summarize()
+            runGuided(access.client(),p,targets)
         }
     }
-    private fun runLocal(text:String,picture:ByteArray?,targets:List<String>,existing:Plan?) {
+
+    private suspend fun runGuided(ai:OpenAi,p:Plan,targets:List<String>) {
+        checkpoint()
+        mode=Mode.Device
+        total=targets.size
+        completed=0
         val pack=selectedPack
-        val side=access.device
-        val cloud=access.takeIf { it.token.isNotBlank() }?.client()
-        inputImage=null
-        panel=Panel.None
-        seeingReport=false
-        runTask(Mode.Local,side=true) {
-            if(existing==null) {
-                offers=emptyList(); reportSpec=""; reportAfter=-1; exhausted=false; steps.clear()
-                plan=null; pending=null
-            }
-            if(!modelStore.installed(pack)) {
-                check(modelStore.bundled(pack)) { "请重新选择模型。" }
-                log("首次准备内置模型")
-                modelStore.install(pack) { done -> current="首次准备内置模型 · ${done*100/pack.bytes}%" }
-            }
-            checkpoint()
-            val model=OnPhoneModel(pack,modelStore)
-            val planner=LocalPlanner(model::infer)
-            var foregroundActive=false
-            try {
-                log("理解商品需求 · ${pack.title}")
-                val p=existing ?: cloud?.plan(history(),picture,compareVariants=true) ?: planner.plan(text,picture)
-                checkpoint()
-                if(p.query.isBlank() || p.question.isNotBlank()) {
-                    lines.add(Line(p.question.ifBlank { "请补充商品名或型号。" }))
-                    return@runTask
-                }
-                plan=p
-                activeDepth=if(depth=="智能") p.depth else depth
-                lines.add(Line(listOf(p.query,p.spec,p.constraints).filter(String::isNotBlank).distinct().joinToString(" · ")))
-                val refreshed=mutableSetOf<String>()
-                val runner=DeviceRun({
-                    if(side!=null) VScreenClient(side) else ShopBridge.foregroundScreen().also { foregroundActive=true }
-                },model::infer,{ request,items ->
-                    cloud?.recheck(request,items) ?: planner.recheck(request,items)
-                },::checkpoint,{ log(it) },{ offer,jpeg ->
-                    val source=if(side==null) LOCAL_SOURCE else DEVICE_SOURCE
-                    val saved=offer.copy(source=source,evidence=if(jpeg.isEmpty()) "" else keep(jpeg))
+        if(!modelStore.installed(pack)) {
+            check(modelStore.bundled(pack)) { "请重新选择本机执行模型。" }
+            log("正在准备本机执行模型")
+            modelStore.install(pack) { done -> current="首次准备中 · ${done*100/pack.bytes}%" }
+        }
+        checkpoint()
+        val model=OnPhoneModel(getApplication(),pack) { message ->
+            log(if(activePlatform.isBlank()) message else "$activePlatform · $message")
+        }
+        val host=when(displayStatus) {
+            DisplayStatus.BuiltIn -> link
+            DisplayStatus.Ready -> DisplaySession(getApplication())
+            else -> throw ScreenInterrupted("副屏连接已失效，请重新连接。")
+        }
+        val refreshed=mutableSetOf<String>()
+        val visited=mutableSetOf<String>()
+        try {
+            val runner=DeviceRun({ MallDisplayScreen(host) },model::infer,ai::recheck,::checkpoint,
+                { log(it) },{ offer,jpeg ->
+                    val saved=offer.copy(source=DEVICE_SOURCE,evidence=if(jpeg.isEmpty()) "" else keep(jpeg))
                     if(refreshed.add(offer.platform)) {
-                        offers=offers.filterNot { it.source==source && it.platform==offer.platform }
+                        offers=offers.filterNot { it.source==DEVICE_SOURCE && it.platform==offer.platform }
                     }
                     offers=mergeOffers(offers,listOf(saved))
                     saved
                 })
-                val listings=runner.collect(p,targets,activeDepth)
-                checkpoint()
-                if(foregroundActive) { foregroundActive=false; ShopBridge.returnAfterSearch() }
-                if(cloud!=null && listings.any { it.offers.isNotEmpty() }) {
-                    attempt("分组分析") {
-                        val summary=cloud.finalReview(p,listings)
-                        checkpoint()
-                        if(summary.isNotBlank()) lines.add(Line(summary))
-                    }
-                }
-                summarize()
-            } catch(e:ScreenInterrupted) {
-                foregroundActive=false
-                lines.add(Line(e.message.orEmpty()))
-                if(offers.isNotEmpty()) reportAfter=lines.lastIndex
-            } finally {
-                if(foregroundActive) ShopBridge.returnAfterSearch()
-                model.close()
-            }
-        }
-    }
-
-    private suspend fun collectOnDevice(config:DeviceConfig,ai:OpenAi,p:Plan,targets:List<String>) {
-        mode=Mode.Side
-        val local=CpmClient(config)
-        log("检查本机视觉模型 · ${config.model.title}")
-        try {
-            if(testedModel!=config) {
-                local.probe()
-                checkpoint()
-                testedModel=config
-            } else local.ready()
-        }
-        catch(e:CancellationException) { throw e }
-        catch(e:LocalModelProblem) { testedModel=null; throw e }
-        catch(_:Exception) {
-            testedModel=null
-            error("无法使用${config.model.title}，请在副屏设置测试本机模型，检查服务、视觉组件与密钥。")
-        }
-        checkpoint()
-        val refreshed=mutableSetOf<String>()
-        val run=DeviceRun({ VScreenClient(config) },local::infer,ai::recheck,::checkpoint,
-            { note -> log(note) },{ offer,jpeg ->
-                val saved=offer.copy(evidence=keep(jpeg))
-                if(refreshed.add(offer.platform)) {
-                    offers=offers.filterNot { it.source==DEVICE_SOURCE && it.platform==offer.platform }
-                }
-                offers=mergeOffers(offers,listOf(saved))
-                saved
-            })
-        val listings=try { run.collect(p,targets,activeDepth) }
-        catch(e:IOException) {
-            if(e is LocalModelProblem) testedModel=null
-            checkpoint()
-            lines.add(Line(e.message ?: "已停止副屏核价。"))
-            if(offers.isNotEmpty()) reportAfter=lines.lastIndex
-            log(lines.last().text)
-            return
-        }
-        checkpoint()
-        if(listings.any { it.offers.isNotEmpty() }) {
-            log("GPT 正在按规格汇总副屏报价")
-            attempt("分组分析") {
-                val summary=ai.finalReview(p,listings)
-                checkpoint()
-                if(summary.isNotBlank()) lines.add(Line(summary))
-            }
-        }
-        summarize()
-    }
-    private suspend fun scan(ai:OpenAi, p:Plan, targets:List<String>) {
-        mode=Mode.Device; total=targets.size; completed=0
-        try {
-            for (platform in targets) {
-                checkpoint()
+            val summary=runner.guided(p,targets,activeDepth,ai::direct,ai::finalReview) { platform ->
+                completed=visited.size
                 activePlatform=platform
-                log("前台核对 · $platform")
-                attempt(platform) {
-                    ShopBridge.scan(platform,p.query,activeDepth,extras,{ log("$platform · $it") }) { cap ->
-                        checkpoint()
-                        val id=keep(cap.jpeg)
-                        log("$platform · 分析${cap.stage}",id)
-                        attempt(platform) {
-                            val found=ai.extract(p,platform,cap.text,cap.jpeg,cap.stage)
-                            checkpoint()
-                            val good=found.filter { it.platform==platform }.map {
-                                it.copy(evidence=id,verified=it.verified && cap.stage=="确认订单")
-                            }
-                            offers=mergeOffers(offers,good)
-                            log("$platform · ${cap.stage}匹配 ${good.size} 条",id)
-                        }
-                    }
-                }
-                completed++
+                if(platform.isEmpty()) mode=Mode.Answer else visited.add(platform)
             }
+            checkpoint()
+            exhausted=true
+            lines.add(Line(summary))
+            reportAfter=lines.lastIndex
         } finally {
-            if(currentCoroutineContext().isActive) ShopBridge.returnToApp()
+            try {
+                if(host is DisplaySession) host.finish()
+                else {
+                    linkIdle?.cancel()
+                    link.disconnect()
+                    displayStatus=probeDisplay()
+                }
+            } finally { model.close() }
         }
-    }
-    private fun summarize() {
-        exhausted=true
-        val count=offers.count { it.verified }
-        val covered=offers.map { it.platform }.distinct().size
-        val summary=when {
-            offers.isEmpty() && mode==Mode.Local -> "本轮未取得能核对的报价。请查看执行记录，检查商城是否已安装、已登录以及是否能读取商品详情。"
-            offers.isEmpty() && mode==Mode.Side -> "本轮未取得可核对的副屏报价。请查看执行记录，检查商城登录、Shizuku 授权和本机服务。"
-            offers.isEmpty() -> "暂时没有找到能核对来源的同款报价。可查看执行记录、尝试前台核价，或发一张商品详情截图。"
-            count==0 -> "找到 $covered 个平台的 ${offers.size} 条报价。尚未核实个人结算金额，以下价格仅供参考。"
-            else -> "共 ${offers.size} 条报价，其中 $count 条已核对订单确认页。点击报价可查看优惠条件和依据。"
-        }
-        lines.add(Line(summary))
-        reportAfter=lines.lastIndex
         log("本轮结束 · ${offers.size} 条报价")
     }
     fun record(o:Offer) {
@@ -690,7 +735,9 @@ class Agent internal constructor(app:Application, internal val modelStore:ModelS
         exhausted=true; reportAfter=lines.lastIndex; panel=Panel.None
     }
     override fun onCleared() {
-        ShopBridge.onControl=null
+        PairingReply.cancel(getApplication())
+        link.disconnect()
+        displayEvents.close()
         abort()
         shots.clear()
         super.onCleared()

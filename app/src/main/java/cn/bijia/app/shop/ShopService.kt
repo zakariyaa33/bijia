@@ -68,7 +68,7 @@ class ShopService : AccessibilityService() {
 object ShopBridge {
     @Volatile private var service: ShopService? = null
     @Volatile private var session: Scan? = null
-    @Volatile private var foreground: ForegroundScreen? = null
+    @Volatile private var visit: NodeScreen? = null
     @Volatile var onControl: ((String) -> Unit)? = null
     private val state = MutableStateFlow(false)
     val connected: StateFlow<Boolean> get() = state
@@ -88,16 +88,23 @@ object ShopBridge {
 
     @Synchronized internal fun interrupt(owner: ShopService) {
         if (service !== owner) return
-        foreground = null
+        visit = null
         session?.control("pause", notify = true)
     }
 
-    @Synchronized internal fun foregroundScreen(): Screen {
-        val owner = service ?: throw ScreenInterrupted("请先在系统无障碍设置中开启拾价前台核价")
-        check(session == null && foreground == null) { "已有前台核价任务正在执行" }
-        return ForegroundScreen(owner, active = { foreground === it }, close = {
-            synchronized(this) { if (foreground === it) foreground = null }
-        }).also { foreground = it }
+    internal fun foregroundScreen(): Screen = ForegroundScreen()
+
+    @Synchronized internal fun begin(screen: NodeScreen): ShopService {
+        val owner = service ?: throw ScreenInterrupted("请先在系统无障碍设置中开启拾价")
+        check(session == null && visit == null) { "已有核价任务正在执行" }
+        visit = screen
+        return owner
+    }
+
+    internal fun current(screen: NodeScreen): Boolean = visit === screen
+
+    @Synchronized internal fun finish(screen: NodeScreen) {
+        if (visit === screen) visit = null
     }
 
     fun returnAfterSearch() {
@@ -119,7 +126,7 @@ object ShopBridge {
     fun pause() = control("pause")
     fun resume() = control("resume")
     @Synchronized fun cancel() {
-        foreground = null
+        visit = null
         session?.job?.cancel()
     }
 
@@ -146,7 +153,7 @@ object ShopBridge {
                     status = { note -> withContext(caller) { status(note) } },
                     accept = { capture -> withContext(caller) { accept(capture) } })
                 synchronized(this@ShopBridge) {
-                    check(session == null && foreground == null) { "已有前台核价任务正在执行" }
+                    check(session == null && visit == null) { "已有核价任务正在执行" }
                     current = scan
                     session = scan
                 }

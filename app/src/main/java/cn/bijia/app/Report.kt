@@ -143,8 +143,6 @@ fun Summary(a:Agent) {
         }
         HorizontalDivider(color=line)
         val p=a.plan
-        val c=LocalContext.current
-        val device=a.access.device!=null
         val specs=remember(a.offers,a.reportSpec) { ReportGroups(a.offers,a.reportSpec) }
         SpecPicker(a,specs)
         val unit=recommend(specs.offers).unit
@@ -152,22 +150,20 @@ fun Summary(a:Agent) {
             val found=specs.offers.filter { it.platform==platform }
             val verified=found.filter { it.verified }
             val low=verified.ifEmpty { found }.minByOrNull { if(unit.isEmpty()) it.price else requireNotNull(it.unitPrice) }
-            val search = { openShop(c,platform,p?.query.orEmpty()) }
-            val action=when {
-                low!=null -> Modifier.clickable { a.selected=low; a.panel=Panel.Detail }
-                device || specs.fromDevice -> Modifier
-                else -> Modifier.clickable(onClick=search)
-            }
+            val action=if(low==null) Modifier else Modifier.clickable { a.selected=low; a.panel=Panel.Detail }
             Row(Modifier.fillMaxWidth().clip(round(10)).then(action).padding(vertical=5.dp),
                 verticalAlignment=Alignment.CenterVertically) {
                 Market(platform)
                 Spacer(Modifier.width(13.dp))
                 Text(if(low==null)"无报价" else if(low.verified)"结算最低" else "参考最低",fontSize=12.sp,
                     color=if(low?.verified==true)accent else soft,modifier=Modifier.weight(1f))
-                if(low==null && (device || specs.fromDevice)) TextButton(onClick=search) { Text("去搜索") }
-                else if(low==null) Text("去搜索",color=soft,fontSize=13.sp)
-                else Amount(comparablePrice(low,unit),18,ink)
-                Icon(Icons.Rounded.ChevronRight,null,Modifier.size(16.dp),tint=soft)
+                if(low==null) {
+                    TextButton(onClick={ a.verify(listOf(platform)) },
+                        enabled=a.mode==Mode.Idle && p!=null && p.question.isBlank()) { Text("副屏补查") }
+                } else {
+                    Amount(comparablePrice(low,unit),18,ink)
+                    Icon(Icons.Rounded.ChevronRight,null,Modifier.size(16.dp),tint=soft)
+                }
             }
         }
         if(a.offers.isNotEmpty()) {
@@ -177,10 +173,8 @@ fun Summary(a:Agent) {
             }
         }
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceEvenly) {
-            TextButton({
-                if(device || a.localMode) a.verify(platforms.keys.toList()) else a.panel=Panel.Verify
-            },enabled=a.mode==Mode.Idle && p!=null && p.question.isBlank()) {
-                Text(if(device) "副屏补查" else if(a.localMode) "本机补查" else "前台核价")
+            TextButton({ a.panel=Panel.Verify },enabled=a.mode==Mode.Idle && p!=null && p.question.isBlank()) {
+                Text("重新核价")
             }
             TextButton({ a.panel=Panel.Manual },enabled=a.mode==Mode.Idle){ Text("记一笔") }
             if(a.steps.isNotEmpty()) TextButton({ a.panel=Panel.Progress }){ Text("执行记录") }

@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.sp
 
 import android.graphics.BitmapFactory
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.*
 import androidx.activity.enableEdgeToEdge
@@ -39,6 +40,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.*
 import androidx.core.view.WindowCompat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 class MainActivity:ComponentActivity() {
@@ -46,6 +48,15 @@ class MainActivity:ComponentActivity() {
     override fun onCreate(savedInstanceState:Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        display(agent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        agent.refreshDisplayStatus()
+    }
+
+    internal fun display(session:Agent) {
         setContent {
             val dark=isSystemInDarkTheme()
             SideEffect {
@@ -71,7 +82,7 @@ class MainActivity:ComponentActivity() {
                 outline=Color(0xFFB6BBCD), outlineVariant=Color(0xFFE6E9F2), primaryContainer=Color(0xFFEDF0FF),
                 surfaceContainer=Color.White, surfaceTint=Color.Transparent
             )
-            MaterialTheme(colorScheme=colors) { Home(agent) }
+            MaterialTheme(colorScheme=colors) { Home(session) }
         }
     }
 }
@@ -140,16 +151,10 @@ fun Home(a:Agent) {
                     Brand(31)
                     Text("拾价",Modifier.padding(start=9.dp),fontSize=21.sp,color=ink,fontWeight=FontWeight.ExtraBold,letterSpacing=1.sp)
                     if(welcome) {
-                        val label=when {
-                            !a.localMode -> "本机模型"
-                            a.selectedPack.id.contains("35b") -> "本机 35B"
-                            a.selectedPack.id.contains("4b") -> "本机 4B"
-                            else -> "本机 1B"
-                        }
                         Row(Modifier.padding(start=10.dp).clip(round(18)).background(paper.copy(.88f))
                             .clickable { focus.clearFocus(); a.panel=Panel.Models }.padding(horizontal=11.dp,vertical=8.dp),
                             verticalAlignment=Alignment.CenterVertically) {
-                            Text(label,color=accent,fontSize=13.sp,fontWeight=FontWeight.SemiBold)
+                            Text("本机模型",color=accent,fontSize=13.sp,fontWeight=FontWeight.SemiBold)
                             Icon(Icons.Rounded.ExpandMore,"切换本机模型",Modifier.size(16.dp),tint=accent)
                         }
                     }
@@ -177,6 +182,12 @@ fun Home(a:Agent) {
                     Text("正在下载模型 · ${(a.downloadProgress*100).toInt()}%   查看进度")
                 }
             } else if(a.mode!=Mode.Idle) LiveTask(a)
+            else a.taskOutcome()?.let { outcome ->
+                TextButton({ a.panel=Panel.Progress },Modifier.fillMaxWidth().padding(horizontal=14.dp)) {
+                    Text(outcome,Modifier.weight(1f),maxLines=2,overflow=TextOverflow.Ellipsis)
+                    Icon(Icons.Rounded.ChevronRight,"查看执行记录",Modifier.size(18.dp))
+                }
+            }
             if(!welcome) Composer(a)
         }
         SnackbarHost(snack,Modifier.align(Alignment.BottomCenter).padding(bottom=100.dp))
@@ -223,26 +234,73 @@ private fun Conversation(a:Agent) {
         if(a.lastFailed) item {
             Row {
                 TextButton(onClick={ a.retry() }) { Text("重新编辑") }
-                TextButton(onClick={ a.panel=Panel.Settings }) { Text("检查 AI 设置") }
+                TextButton(onClick={ a.panel=Panel.Settings }) { Text("检查比价设置") }
             }
+        }
+    }
+}
+
+// Some idle states are follow-up questions. Never describe an old step as a finished search.
+internal fun Agent.taskOutcome():String? {
+    if(mode!=Mode.Idle || steps.lastOrNull()?.label!=current) return null
+    return when {
+        lastFailed -> "本轮未完成 · $current"
+        current=="任务已停止" || current.startsWith("本轮结束 · ") -> current
+        else -> null
+    }
+}
+
+@Composable
+private fun StepTimer(started:Long) {
+    // Step timestamps use wall time. After opening the view, advance on the monotonic clock.
+    val origin=remember(started) {
+        SystemClock.elapsedRealtime()-(System.currentTimeMillis()-started).coerceAtLeast(0L)
+    }
+    var seconds by remember(started) { mutableLongStateOf((SystemClock.elapsedRealtime()-origin)/1000) }
+    LaunchedEffect(started) {
+        while(true) {
+            val elapsed=SystemClock.elapsedRealtime()-origin
+            seconds=elapsed/1000
+            delay(1000-elapsed%1000)
+        }
+    }
+    val duration=if(seconds<60) "$seconds 秒" else "${seconds/60} 分 ${seconds%60} 秒"
+    Text("本步已用 $duration",color=accent,fontSize=13.sp)
+}
+
+@Composable
+internal fun CurrentStep(a:Agent,compact:Boolean) {
+    val step=a.steps.lastOrNull()?.takeIf { it.label==a.current }
+    Text(a.current.ifBlank { "准备中" },fontSize=if(compact) 14.sp else 16.sp,
+        fontWeight=FontWeight.SemiBold,color=ink,maxLines=if(compact) 2 else 4,overflow=TextOverflow.Ellipsis)
+    Row(verticalAlignment=Alignment.CenterVertically) {
+        when {
+            a.paused -> Text("已暂停",color=accent,fontSize=13.sp)
+            step!=null -> StepTimer(step.time)
+            else -> Text("进行中",color=accent,fontSize=13.sp)
+        }
+        if(a.mode==Mode.Device && a.offers.isNotEmpty()) {
+            Text("  ·  ${a.offers.size} 条报价",color=soft,fontSize=13.sp,maxLines=1)
+        }
+        if(compact) Icon(Icons.Rounded.ChevronRight,"查看执行记录",Modifier.size(16.dp),tint=accent)
+        else if(step!=null) {
+            Spacer(Modifier.weight(1f))
+            Text(stamp(step.time),color=soft,fontSize=12.sp)
         }
     }
 }
 
 @Composable
 private fun LiveTask(a:Agent) {
-    Column(Modifier.fillMaxWidth().padding(horizontal=14.dp,vertical=3.dp).background(mist,round(17)).padding(start=14.dp,end=6.dp,top=4.dp,bottom=6.dp)) {
-        Row(verticalAlignment=Alignment.CenterVertically) {
-            Column(Modifier.weight(1f).clickable { a.panel=Panel.Progress }) {
-                Text(if(a.paused)"已暂停 · 等待继续" else a.current,color=ink,fontSize=14.sp,fontWeight=FontWeight.SemiBold,maxLines=2,overflow=TextOverflow.Ellipsis)
-                Text(listOf(a.activeDepth,"已找到 ${a.offers.size} 条","查看过程 ›").filter { it.isNotBlank() }.joinToString("  ·  "),color=accent,fontSize=12.sp)
-            }
-            RoundIcon(if(a.paused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,if(a.paused)"继续" else "暂停"){
-                if(a.paused) a.resume() else a.pause()
-            }
-            RoundIcon(Icons.Rounded.Stop,"停止任务"){ a.stop() }
+    Row(Modifier.fillMaxWidth().padding(horizontal=14.dp,vertical=3.dp).background(mist,round(17))
+        .padding(start=14.dp,end=6.dp,top=6.dp,bottom=6.dp),verticalAlignment=Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).clickable { a.panel=Panel.Progress }) {
+            CurrentStep(a,compact=true)
         }
-        if(!a.paused) LinearProgressIndicator(Modifier.fillMaxWidth().padding(end=8.dp).height(2.dp),color=accent,trackColor=accent.copy(alpha=.12f))
+        RoundIcon(if(a.paused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,if(a.paused)"继续" else "暂停"){
+            if(a.paused) a.resume() else a.pause()
+        }
+        RoundIcon(Icons.Rounded.Stop,"停止任务"){ a.stop() }
     }
 }
 
@@ -258,11 +316,14 @@ internal fun Composer(a:Agent, hero:Boolean=false) {
         ambientColor=Color(0xFF7887DD),spotColor=Color(0xFF7A8BEC)),color=paper,shape=shape,
         border=BorderStroke(1.dp,if(hero) accent.copy(.16f) else line)) {
         Column(Modifier.padding(12.dp,if(hero) 14.dp else 7.dp,12.dp,10.dp)) {
-            if(a.image!=null) Row(verticalAlignment=Alignment.CenterVertically) {
-                Thumb(a.image,Modifier.size(56.dp).clip(round(12)))
-                RoundIcon(Icons.Rounded.Close,"移除图片"){ a.image=null }
-                if(a.plan!=null && a.mode==Mode.Idle && a.access.token.isNotEmpty())
-                    TextButton(onClick={ focus.clearFocus(); a.supplement() }) { Text("补充到当前报告") }
+            if(a.image!=null) {
+                Row(verticalAlignment=Alignment.CenterVertically) {
+                    Thumb(a.image,Modifier.size(56.dp).clip(round(12)))
+                    RoundIcon(Icons.Rounded.Close,"移除图片"){ a.image=null }
+                    if(a.plan!=null && a.mode==Mode.Idle && a.access.token.isNotEmpty())
+                        TextButton(onClick={ focus.clearFocus(); a.supplement() }) { Text("补充到当前报告") }
+                }
+                Subtle("发送时会把你选的图片交给 GPT，请先遮挡隐私。",Modifier.padding(top=6.dp))
             }
             BasicTextField(value=a.draft,onValueChange={ a.draft=it.take(3000) },modifier=Modifier.fillMaxWidth()
                 .padding(horizontal=9.dp,vertical=6.dp).heightIn(min=if(hero) 48.dp else 28.dp),maxLines=4,
@@ -272,8 +333,7 @@ internal fun Composer(a:Agent, hero:Boolean=false) {
                         a.busyImage -> "正在处理图片…"
                         a.mode!=Mode.Idle -> "补充条件，调整本次任务…"
                         a.image!=null -> "补充商品要求（可选）"
-                        a.localMode && a.access.token.isBlank() -> "输入商品名或型号"
-                        a.lines.isEmpty() -> "输入商品名，或粘贴商品链接"
+                        a.lines.isEmpty() -> "输入商品名或型号"
                         else -> "继续追问或修改比价条件"
                     },color=soft.copy(alpha=.88f),fontSize=if(hero) 16.sp else 15.sp)
                     field()
