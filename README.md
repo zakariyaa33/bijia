@@ -55,7 +55,7 @@
 .\package-local.ps1
 ```
 
-脚本调用 `prepare-models.ps1` 检查 `models/default/`。缺少权重或视觉投影时会从 [OpenBMB 固定版本](https://huggingface.co/openbmb/MiniCPM-V-4.7-1B-gguf/tree/e81247fa2eac0d99e43aeac55da199221959af15) 续传，已校验的本地文件可离线复用。也可以单独运行 `.\prepare-models.ps1`。模型许可和校验值见[第三方说明](app/src/main/assets/licenses/offline/NOTICE.txt)。
+仓库用 Git LFS 管理 [默认模型](models/default/)，两份文件共 1,782,121,664 字节。克隆后可运行 `git lfs pull`。如果下载的是源码压缩包，或目录里只有 LFS 指针，可运行 `pwsh -File .\prepare-models.ps1` 从 [OpenBMB 固定版本](https://huggingface.co/openbmb/MiniCPM-V-4.7-1B-gguf/tree/e81247fa2eac0d99e43aeac55da199221959af15) 补齐。正式打包脚本也会自动执行此检查，已校验的文件可离线复用。模型许可和校验值见[第三方说明](app/src/main/assets/licenses/offline/NOTICE.txt)。
 
 本地打包会自动执行 [TLS 客户端证书自检](tools/tests/tls-client/README.md)，复用 Robolectric 的 Conscrypt 桌面测试依赖。签名后会[检查 APK 中的配对和副屏入口](tools/tests/check-display-dex.ps1)。检查详情和未覆盖的手机场景见[验收记录](CHECKS.md)。
 
