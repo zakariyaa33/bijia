@@ -1,0 +1,7 @@
+*.key
+*.pem
+*.crt
+*.cer
+*.pfx
+*.der
+.env*

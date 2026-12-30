@@ -1,0 +1,13 @@
+<resources>
+    <string name="app_name">拾价</string>
+    <string name="shop_service_label">拾价 · 前台核价</string>
+    <string name="shop_service_description">仅在你发起前台核价后，读取淘宝、京东和拼多多的购物页面文字及截图，发送给你配置的 AI 分析价格。截图可能包含收货地址等隐私。可自动搜索、滚动、查看商品，另行授权后可尝试领券和加购。禁止提交订单和支付。可随时暂停或结束。</string>
+    <color name="icon_background">#414BFC</color>
+    <color name="start_background">#EDF1FF</color>
+    <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/start_background</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+</resources>
