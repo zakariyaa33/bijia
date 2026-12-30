@@ -20,7 +20,7 @@ import org.json.JSONObject
 
 /** Synthetic Responses protocol fixture. Binds only to the loopback interface.
  * The short-lived certificate is trusted only in this test JVM and is never distributed. */
-internal class LoopbackResponses : AutoCloseable {
+internal class LoopbackResponses(private val reply: ((JSONObject) -> String)? = null) : AutoCloseable {
     private val original=HttpsURLConnection.getDefaultSSLSocketFactory()
     private val server:ServerSocket
     private val listener:Thread
@@ -126,7 +126,7 @@ internal class LoopbackResponses : AutoCloseable {
     private fun respond(body:JSONObject):JSONObject {
         val out=JSONArray()
         val input=body.getJSONArray("input").getJSONObject(0).getJSONArray("content").getJSONObject(0).getString("text")
-        val result=when {
+        val result=reply?.invoke(body) ?: when {
             body.has("tools") -> {
                 val market=JSONObject(input).getString("平台")
                 calls += market

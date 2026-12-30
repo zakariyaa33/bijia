@@ -1,10 +1,58 @@
-# 拾价 · Android 个人试用版 0.2.1
+# 拾价 · Android 内置模型版
 
 拾价用中文对话发起一次性比价，比较淘宝（含天猫）、京东和拼多多的同款商品。采用普通手机单栏布局，支持浅色和深色模式。没有定时监控、后台常驻比价、自动下单或付款功能。
 
-**当前状态**　已在 Windows 上用 Robolectric 启动实际 MainActivity，并跑通 8 个界面场景。详情和截图见[本机验收清单](CHECKS.md)。这是自签名个人试用包。没有连接 Find N6，也没有使用真实 OpenAI 密钥或已登录的购物账号做端到端测试。网页检索、无障碍操作、自动领券、加购、订单确认页核价的真实成功率尚未得到验证。安装包无内置报价或演示商品数据，示例问题只会填入输入框。
+## 直接开始
 
-## 安装和第一次比价
+1. 在 Android 11 及以上的 ARM64 手机上安装 `dist/Shijia-Builtin.apk`（约 1.85 GB）。包内已有 MiniCPM-V 4.7 1B、视觉投影和推理引擎。首次比价会自动解包并校验约 1.78 GB 的模型文件，安装前建议至少留出 4 GB 可用空间。
+2. 打开拾价，输入商品和型号，例如「PS5 光驱版」，点发送。首次按提示在系统无障碍设置中开启「拾价 · 内置版 · 前台核价」，返回后继续。默认模式无需下载模型、填写密钥或安装 Shizuku。
+3. 拾价依次在前台打开已安装的淘宝、京东、拼多多，自动输入搜索词并核对页面报价。商城需要联网，登录和验证由你完成。核价期间请勿操作商城，遇到页面无法识别时可查看执行记录。真机成功率和速度仍待验证，详见[本机验收清单](CHECKS.md)。
+
+要换模型，点首页顶部「本机 1B」，选择下载 Qwen3-VL 4B（约 3.33 GB）或 MiniCPM-V 4.7 35B-A3B（约 22.29 GB）。校验通过后自动切换，可随时换回内置版。下载大小不代表运行内存，较大模型可能无法在部分手机上加载。
+
+内置版使用调试签名和独立包名 `cn.bijia.app.preview`，可与旧版 `cn.bijia.app` 并存。覆盖同签名的副屏测试版会保留原有配置。若已配置 GPT，选择本机模型后，GPT 仍参与规划、规格补查与汇总。全新安装默认在本机处理。
+
+## 副屏核价与本机模型切换
+
+以下是可选的高级用法。仅在需要隐藏商城界面时才需要副屏服务。下文的端口、令牌和模型服务说明适用于旧版外部服务模式。
+
+从首页发起一次比价。GPT 解析需求，拾价在手机副屏依次打开淘宝、京东和拼多多，定位搜索框、输入并回读关键词、提交搜索。明确的控件直接操作，入口或商品不明确时由本机视觉模型识别。详情页由本机模型指出标题、店铺、已选规格、价格和可选项的位置，拾价从页面文字提取金额，记录本地截图依据。GPT 根据各平台的记录决定要补查的规格，拾价回到原商品，确认选中项和价格稳定再记价。每轮最多 3 次补查决策，最多补查 6 项，每件商品最多 3 项。
+
+### 第一次连接
+
+1. 先在手机上登录三家商城。按 [Shizuku 使用手册](https://shizuku.rikka.app/zh-hans/guide/setup/) 启动服务，Android 11 及以上可用无线调试，重启手机后需要重新启动。将 Shizuku 权限授予 [Agent-VScreen](https://github.com/kilolonion/agent-vscreen/blob/main/README.zh-CN.md)。
+2. 在 Agent-VScreen 打开本机 HTTP 服务，开启 **Agent-VScreen 自己的只读无障碍服务**，确保能读取输入框和焦点。按[接入说明](https://github.com/kilolonion/agent-vscreen/blob/main/API.md)创建允许查看和操作商城的独立 `avs_` 令牌。拾价不接受一次性接入码。记录实际端口，默认 18765。无需授予系统设置操作权限。
+3. 按下表在手机加载一款视觉模型，启动只监听 `127.0.0.1` 的本机服务，设置单独的 Bearer 密钥。模型、运行环境和副屏服务需要另外安装。只使用信任且不会转发截图的本机服务。
+4. 打开拾价「设置」，保留或选择云端 GPT。关闭「前台核价」，打开「副屏核价」，选择「本机视觉模型」，填写两个端口和各自的密钥。点「测试本机视觉模型」读取随机数字图片并检验 JSON 输出，成功后点「应用设置」。该测试不打开商城。初次执行或换模型后会自动做同样的检查。
+5. 发送「帮我查三家商城 iPhone 16 国行 256GB 和 512GB 的全新机价格，按容量分开比较」。任务期间可切回其他应用，系统会显示任务通知，Agent-VScreen 也可能显示进度浮窗。可在拾价内暂停或停止，允许通知后也可从通知栏停止。系统省电限制或回收进程可能中断任务。
+
+### 更换外部服务中的模型
+
+先停止当前任务，在外部推理服务中加载新权重并启动接口，再在拾价高级设置中选择对应一项。外部服务的权重由该服务管理。切换服务或改端口需要重新输入对应密钥。关闭副屏并应用后会清除两套本机连接配置。
+
+| 选项 | 本机运行方式 | 注意事项 |
+| --- | --- | --- |
+| 旗舰 35B（默认） | [MobiInfer](https://github.com/IPADS-SAI/Mobiinfer-Android/blob/main/Android-App/README.md) 的 MiniCPM-V 4.7 35B-A3B Q3 完整视觉包，开启 Local API | 需兼容的 Hexagon NPU，建议先核对官方设备要求并留足存储空间。单个主模型文件不够。 |
+| 轻量 4B | MobiInfer 的 Qwen3-VL-4B-Instruct Q4_K_M 和视觉投影，合计约 3.3 GB | [Dense 模型服务](https://github.com/IPADS-SAI/Mobiinfer-Android/blob/main/Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/LocalApiSettingsController.kt#L567-L574) 受版本及实验性 Dense Server-First 支持限制。无法开启时，可用其他本机兼容服务和「自定义」。 |
+| 迷你 1B | [MiniCPM-V 4.7 1B](https://huggingface.co/openbmb/MiniCPM-V-4.7-1B-gguf/tree/main) 的 Q4_K_M 和配套 F16 视觉投影，合计约 1.8 GB | 旗舰负载过高时可先试这一档。使用本机 llama-server，设置别名 `minicpm-v-4.7-1b`。文件大小不等于运行内存。 |
+| 自定义 | 填本机服务 `GET /v1/models` 返回的精确模型 ID | 需支持 Bearer、`POST /v1/chat/completions`、JPEG 数据 URI、非流式 JSON 指令输出，响应的 model 要与所选 ID 一致。 |
+
+若手机上已有支持 MiniCPM-V 4.7 的 [llama-server](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)，在模型文件目录下可这样启动 1B 版。先在私有目录 `$HOME/bijia.key` 保存专用随机密钥，单独一行，勿使用云端凭据。端口 8080 被占用时，修改命令和拾价中的端口。
+
+```sh
+llama-server --host 127.0.0.1 --port 8080 --api-key-file "$HOME/bijia.key" \
+  --alias minicpm-v-4.7-1b -m MiniCPM-V-4_7-1B-Q4_K_M.gguf \
+  --mmproj mmproj-model-f16.gguf -c 4096 --jinja \
+  --chat-template-kwargs '{"enable_thinking":false}'
+```
+
+### 结果与隐私
+
+- 副屏模式跳过公开比价和旧版前台自动操作。GPT 收到对话、你主动选择的图片，以及副屏整理出的商品、店铺、选项、报价、优惠和价格原文。拾价只将副屏截图发往指定的本机视觉服务。Agent-VScreen 与推理服务各自的记录策略由对应应用管理。
+- 详情页显示金额作为参考价，不能保证优惠资格或最终结算价。此模式不执行领券、加购、提交订单和付款。报告中可切换规格查看，遇到验证、登录、无法确认商品或缺少可读节点时，查看「执行记录」了解停止原因。请勿在主屏同时使用正在核价的商城。
+- 本机模型和副屏服务不可用时会显示失败原因。不会无提示换模型、把副屏截图转发至云端或接管主屏。若要切回原有公开比价流程，关闭「副屏核价」并应用设置。
+
+## 旧版 0.2.1 的安装和云端比价
 
 1. 将 `dist/Shijia-0.2.1.apk` 复制到手机并安装。已安装本项目 0.1.0、0.1.1 或 0.2.0 签名版时直接覆盖，保留应用设置。支持 Android 11 及以上，未要求 Root。系统或厂商可能对侧载应用及其无障碍服务施加额外限制。若系统不允许启用，可只用网页和截图方式。
 2. 首次打开时可以先点「手动记价」，输入一条真实报价，点「记一笔」再加一条同款报价，查看无需联网的排序、单位价格和试算。点右上角新对话可清空记录。
@@ -65,6 +113,20 @@
 ## 构建和复测
 
 开发栈为 Kotlin 2.0.21、Jetpack Compose、AGP 8.7.3、Gradle 8.9 和 JDK 17。Android minSdk 30，compileSdk 和 targetSdk 均为 35。Windows 当前工作区内有独立工具链，源码压缩包不含工具链、缓存或签名密钥。
+
+### 生成内置版
+
+使用 PowerShell 7，配置好 `JAVA_HOME` 和 `ANDROID_HOME`，安装 Build Tools 35.0.0、NDK 26.2.11394342 和 CMake 3.22.1。安装包和模型文件使用 Git LFS 管理。若拉取后本地仍缺少模型，将[固定版本的 1B 模型文件](https://huggingface.co/openbmb/MiniCPM-V-4.7-1B-gguf/tree/e81247fa2eac0d99e43aeac55da199221959af15)中的 `MiniCPM-V-4_7-1B-Q4_K_M.gguf` 和 `mmproj-model-f16.gguf` 放在 `models/default/`。模型来源、校验值和许可见[第三方说明](app/src/main/assets/licenses/offline/NOTICE.txt)。
+
+```powershell
+git lfs pull --include="models/default/*"
+.\gradlew.bat -PbuiltinPreview :app:assembleDebug :app:lintDebug :app:testDebugUnitTest
+.\bundle-preview.ps1 -Output dist/Shijia-Rebuilt.apk
+```
+
+Gradle 产生不带权重的中间包。打包脚本核对模型清单，写入两个未压缩的资源，完成对齐、调试签名和包内文件复验。脚本不会覆盖已有文件，重复打包时可用 `-Output` 指定新文件名。
+
+### 常规构建与原版签名
 
 ```powershell
 .\self-check.ps1

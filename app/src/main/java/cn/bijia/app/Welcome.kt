@@ -100,11 +100,13 @@ internal fun Welcome(a:Agent) {
                 }
             }
             Spacer(Modifier.height(if(compact) 12.dp else 22.dp))
-            Row(Modifier.align(Alignment.CenterHorizontally).clip(round(16)).clickable { a.panel=Panel.Settings }
+            Row(Modifier.align(Alignment.CenterHorizontally).clip(round(16)).clickable {
+                a.panel=if(a.localMode) Panel.Models else Panel.Settings
+            }
                 .padding(horizontal=14.dp,vertical=10.dp),verticalAlignment=Alignment.CenterVertically) {
-                Icon(if(a.access.token.isBlank()) Icons.Rounded.Key else Icons.Rounded.AutoAwesome,null,
+                Icon(Icons.Rounded.AutoAwesome,null,
                     Modifier.size(15.dp),tint=soft)
-                Text(if(a.access.token.isBlank()) "连接 AI 模型" else a.access.model,Modifier.padding(horizontal=6.dp),
+                Text(if(a.localMode) a.selectedPack.title else a.access.model,Modifier.padding(horizontal=6.dp),
                     color=soft,fontSize=12.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
                 Icon(Icons.Rounded.ChevronRight,null,Modifier.size(14.dp),tint=soft)
             }

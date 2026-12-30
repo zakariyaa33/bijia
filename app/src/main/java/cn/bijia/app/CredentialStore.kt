@@ -1,6 +1,8 @@
 package cn.bijia.app
 
 import android.content.Context
+import cn.bijia.app.device.DeviceConfig
+import cn.bijia.app.device.LocalModel
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import java.io.File
@@ -56,6 +58,10 @@ internal class CredentialStore(context:Context) {
         require(secureUrl(access.endpoint))
         require(access.token.length in 1..1024 && access.token.all { it.code in 33..126 })
         require(access.endpoint==defaultEndpoint || !access.token.startsWith("sk-"))
+        access.device?.let {
+            require(access.token!=it.cpmToken && access.token!=it.screenToken && access.token!=it.customId)
+            require(access.model!=it.cpmToken && access.model!=it.screenToken)
+        }
         require(access.model.matches(Regex("""[^\s\p{Cc}\p{Cf}]{1,512}""")))
     }
 
@@ -67,8 +73,13 @@ internal class CredentialStore(context:Context) {
         val iv=cipher.iv
         check(iv.size==IV_BYTES)
         cipher.updateAAD(header)
-        val data=JSONObject().put("token",access.token).put("endpoint",access.endpoint)
-            .put("model",access.model).toString().toByteArray(Charsets.UTF_8)
+        val record=JSONObject().put("token",access.token).put("endpoint",access.endpoint).put("model",access.model)
+        access.device?.let {
+            record.put("device",JSONObject().put("cpmPort",it.cpmPort).put("cpmToken",it.cpmToken)
+                .put("localModel",it.model.name).put("customId",it.customId)
+                .put("screenPort",it.screenPort).put("screenToken",it.screenToken))
+        }
+        val data=record.toString().toByteArray(Charsets.UTF_8)
         val encrypted=try { header+iv+cipher.doFinal(data) } finally { data.fill(0) }
         // Both files are in the same private directory. Never remove the last
         // working record before the replacement is durable and ready to rename.
@@ -98,7 +109,11 @@ internal class CredentialStore(context:Context) {
         val decrypted=cipher.doFinal(bytes,offset,bytes.size-offset)
         try {
             val data=JSONObject(String(decrypted,Charsets.UTF_8))
-            Access(data.getString("token"),data.getString("model"),data.getString("endpoint")).also(::validate)
+            val device=data.optJSONObject("device")?.let {
+                DeviceConfig(it.getInt("cpmPort"),it.getString("cpmToken"),it.getInt("screenPort"),it.getString("screenToken"),
+                    LocalModel.valueOf(it.optString("localModel",LocalModel.FLAGSHIP.name)),it.optString("customId",""))
+            }
+            Access(data.getString("token"),data.getString("model"),data.getString("endpoint"),device).also(::validate)
         } finally {
             decrypted.fill(0)
         }

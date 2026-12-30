@@ -26,6 +26,25 @@ class ReportTest {
         assertEquals(low,recommend(listOf(low,official.copy(price=Double.NaN))).cheapest)
         assertEquals("¥0.004",unitMoney(.004))
     }
+    @Test fun deviceResultsCompareOnlyOneSpecAtATime() {
+        val first=low.copy(spec="１.５Ｌ",source="副屏采集")
+        val same=official.copy(spec=" 1.5l ",source="副屏采集")
+        val other=low.copy(spec="15L",price=8.0,unitPrice=.53,source="副屏采集")
+        val offers=listOf(first,same,other)
+        val initial=ReportGroups(offers,"")
+        assertEquals(2,initial.groups.size)
+        assertEquals(listOf(first,same),initial.offers)
+        assertEquals(same,recommend(initial.offers).cheapest)
+        assertEquals(listOf(other),ReportGroups(offers,"15l").offers)
+        assertEquals(initial.offers,ReportGroups(offers,"old").offers)
+    }
+    @Test fun ordinaryReportsRemainUngroupedEvenWithDifferentSpecs() {
+        val offers=listOf(low.copy(spec="250ml×4"),official.copy(spec="250ml×6"))
+        val groups=ReportGroups(offers,"250ml×4")
+        assertEquals(1,groups.groups.size)
+        assertEquals(offers,groups.offers)
+        assertTrue(ReportGroups(emptyList(),"old").offers.isEmpty())
+    }
     @Test fun deduplicationDoesNotLoseIndependentPrices() {
         val latest=low.copy(timestamp=low.timestamp+100)
         assertEquals(listOf(latest),mergeOffers(listOf(low),listOf(latest)))

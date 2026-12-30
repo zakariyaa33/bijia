@@ -29,6 +29,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import cn.bijia.app.shop.ShopBridge
+import androidx.activity.ComponentActivity
+import androidx.lifecycle.withResumed
 
 @Composable
 private fun Modal(a:Agent,title:String,content:@Composable ColumnScope.()->Unit) {
@@ -53,9 +55,29 @@ private fun Action(label:String,enabled:Boolean=true,onClick:()->Unit) {
 @Composable
 fun Dialogs(a:Agent) {
     val connected by ShopBridge.connected.collectAsState()
+    val host=LocalContext.current as? ComponentActivity
     val connection=if(a.panel==Panel.Settings || a.panel==Panel.Permission) remember { ConnectionDraft(a.access) } else null
     when(a.panel) {
         Panel.None -> Unit
+        Panel.Models -> LocalModels(a)
+        Panel.LocalPermission -> Modal(a,"允许拾价操作商城") {
+            val context=LocalContext.current
+            var requested by remember { mutableStateOf(false) }
+            LaunchedEffect(requested,connected) {
+                if(requested && connected) host?.lifecycle?.withResumed { a.resumeAfterPermission() }
+            }
+            Subtle("首次使用时，请在系统无障碍设置里开启「"+context.getString(R.string.shop_service_label)+"」，然后返回拾价。")
+            Subtle("拾价会在前台打开淘宝、京东和拼多多，输入搜索词、查看商品并切换规格。仅在本次任务内读取商城页面，截图在手机上分析。不会加购、下单或付款。")
+            if(a.access.token.isNotBlank()) Subtle("已配置的 GPT 会收到购买需求、主动添加的图片和整理后的商品报价。")
+            Action(if(connected) "继续比价" else "去开启无障碍") {
+                if(connected) a.resumeAfterPermission()
+                else runCatching {
+                    context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    requested=true
+                }.onFailure { a.notice="请在系统设置的无障碍服务中找到拾价" }
+            }
+            TextButton(onClick={ a.panel=Panel.None }) { Text("暂不开启") }
+        }
         Panel.Settings -> SettingsScreen(a,connected,checkNotNull(connection))
         Panel.Manual -> Modal(a,"记录同款报价"){ Manual(a) }
         Panel.Evidence -> Dialog(onDismissRequest={ a.panel=Panel.None },properties=DialogProperties(
@@ -119,9 +141,9 @@ fun Dialogs(a:Agent) {
             val p=a.plan
             Subtle("核对「${p?.query.orEmpty()}」的当前账号价格")
             if(a.access.token.isBlank()) Action("先连接 AI"){ a.panel=Panel.Settings }
-            else if(!a.useDevice || !connected) Action("设置前台核价"){ a.panel=Panel.Permission }
+            else if(a.access.device==null && (!a.useDevice || !connected)) Action("设置前台核价"){ a.panel=Panel.Permission }
             else {
-                CartPermission(a)
+                if(a.access.device==null) CartPermission(a)
                 Action("依次核对三家平台"){ a.verify(platforms.keys.toList()) }
                 platforms.keys.forEach { platform ->
                     OutlinedButton(onClick={ a.verify(listOf(platform)) },modifier=Modifier.fillMaxWidth()) { Text("只核对"+platform) }

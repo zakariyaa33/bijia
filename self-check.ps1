@@ -14,9 +14,9 @@ try {
         ([xml](Get-Content -LiteralPath $_.FullName -Encoding UTF8 -Raw)).testsuite
     }
     $ui = $results | Where-Object { $_.name -eq 'cn.bijia.app.PhoneUiTest' }
-    if (!$ui -or [int]$ui.tests -lt 8 -or [int]$ui.skipped -gt 0) { throw "Missing full UI run" }
+    if (!$ui -or [int]$ui.tests -lt 12 -or [int]$ui.skipped -gt 0) { throw "Missing full UI run" }
     $results | Select-Object name,tests,failures,errors,skipped | Format-Table
-    $screens = @('home','small-dark','summary','report','savings','direct','settings','models','saved')
+    $screens = @('home','small-dark','summary','report','savings','direct','settings','models','saved','local-models')
     foreach ($screen in $screens) {
         $file = Get-Item -LiteralPath "app/build/phone-check/$screen.png"
         if ($file.Length -lt 1024) { throw "Screenshot is empty: $screen" }

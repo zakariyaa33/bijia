@@ -1,0 +1,45 @@
+本机视觉模型与原生推理库的第三方许可
+
+OpenBMB MiniCPM-V 4.7 1B
+
+模型仓库为 openbmb/MiniCPM-V-4.7-1B-gguf，许可为 Apache License 2.0，
+全文见同目录的 Apache-2.0.txt。下列两份文件均来自 OpenBMB 官方发布的
+同一版本，应用直接使用原始 GGUF 文件，未自行量化、训练或修改参数。
+
+固定版本 e81247fa2eac0d99e43aeac55da199221959af15
+https://huggingface.co/openbmb/MiniCPM-V-4.7-1B-gguf/tree/e81247fa2eac0d99e43aeac55da199221959af15
+
+语言模型权重（Q4_K_M）  MiniCPM-V-4_7-1B-Q4_K_M.gguf
+大小  672003680 字节
+SHA-256  f18f594747e5317ab490cff9c06339c9cfb89acbe2f02ebc48a4e167bc23576d
+
+视觉投影文件（F16）  mmproj-model-f16.gguf
+大小  1110117984 字节
+SHA-256  fb9cc047a3cdad5317fd8433a4aeda2d22f00f02ca4bd93b34ad84165b25a900
+
+Android arm64-v8a 原生推理库
+
+libbijia_vision.so 使用 llama.cpp、ggml CPU 后端及 mtmd 多模态模块。
+固定版本 533fce6b4d613fcd1dc9ed64510d41608aee9cb7
+https://github.com/ggml-org/llama.cpp/tree/533fce6b4d613fcd1dc9ed64510d41608aee9cb7
+
+以下路径相对于上述 llama.cpp 版本，许可原文见同目录对应文件。
+
+llama.cpp.txt    仓库根目录 LICENSE（MIT）。ggml/src/ggml-cpu/ops.cpp
+                 中的 YaRN 算法同样使用 MIT 许可。
+                 Copyright (c) 2023 Jeffrey Quesnelle and Bowen Peng.
+                 https://github.com/jquesnelle/yarn
+
+vendor-hash.txt  vendor/hash 中的 xxHash（BSD 2-Clause）、
+                 rotate-bits（MIT）、SHA-1 和 SHA-256（公有领域）。
+
+miniaudio.txt    vendor/miniaudio/miniaudio.h 的许可声明。
+                 可选公有领域或 MIT No Attribution。
+
+wuffs.txt        vendor/wuffs/LICENSE 及 wuffs-v0.4.c 的版权声明。
+                 Wuffs 的许可为 MIT 或 Apache License 2.0。
+
+android-ndk.txt  Android NDK 26.2.11394342 中的 LLVM 运行库许可，
+                 含静态链接的 libc++ 和 libc++abi，摘自 NOTICE.toolchain。
+                 LLVM 例外条款仅适用于相应运行库。
+                 https://developer.android.com/ndk

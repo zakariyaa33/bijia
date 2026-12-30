@@ -4,10 +4,13 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val builtinPreview = providers.gradleProperty("builtinPreview").isPresent
+
 android {
     namespace = "cn.bijia.app"
     compileSdk = 35
     buildToolsVersion = "35.0.0"
+    ndkVersion = "26.2.11394342"
 
     defaultConfig {
         applicationId = "cn.bijia.app"
@@ -15,14 +18,30 @@ android {
         targetSdk = 35
         versionCode = 4
         versionName = "0.2.1"
+        ndk { abiFilters += "arm64-v8a" }
+        externalNativeBuild.cmake {
+            arguments += "-DANDROID_STL=c++_static"
+            targets += "bijia_vision"
+        }
     }
 
+    externalNativeBuild.cmake {
+        path = file("src/main/cpp/CMakeLists.txt")
+        version = "3.22.1"
+    }
     buildFeatures { compose = true }
     testOptions {
         unitTests.isIncludeAndroidResources = true
     }
 
+    if (builtinPreview) sourceSets["debug"].res.srcDir("src/preview/res")
     buildTypes {
+        debug {
+            if (builtinPreview) {
+                applicationIdSuffix = ".preview"
+                versionNameSuffix = "-builtin"
+            }
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true

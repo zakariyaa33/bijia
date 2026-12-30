@@ -6,6 +6,8 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
+import cn.bijia.app.device.Screen
+import cn.bijia.app.device.ScreenInterrupted
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -66,25 +68,42 @@ class ShopService : AccessibilityService() {
 object ShopBridge {
     @Volatile private var service: ShopService? = null
     @Volatile private var session: Scan? = null
+    @Volatile private var foreground: ForegroundScreen? = null
     @Volatile var onControl: ((String) -> Unit)? = null
     private val state = MutableStateFlow(false)
     val connected: StateFlow<Boolean> get() = state
 
-    internal fun attach(owner: ShopService) {
+    @Synchronized internal fun attach(owner: ShopService) {
         if (service !== owner) cancel()
         service = owner
         state.value = true
     }
 
-    internal fun detach(owner: ShopService) {
+    @Synchronized internal fun detach(owner: ShopService) {
         if (service !== owner) return
         cancel()
         service = null
         state.value = false
     }
 
-    internal fun interrupt(owner: ShopService) {
-        if (service === owner) session?.control("pause", notify = true)
+    @Synchronized internal fun interrupt(owner: ShopService) {
+        if (service !== owner) return
+        foreground = null
+        session?.control("pause", notify = true)
+    }
+
+    @Synchronized internal fun foregroundScreen(): Screen {
+        val owner = service ?: throw ScreenInterrupted("请先在系统无障碍设置中开启拾价前台核价")
+        check(session == null && foreground == null) { "已有前台核价任务正在执行" }
+        return ForegroundScreen(owner, active = { foreground === it }, close = {
+            synchronized(this) { if (foreground === it) foreground = null }
+        }).also { foreground = it }
+    }
+
+    fun returnAfterSearch() {
+        val owner=service ?: return
+        if(owner.rootInActiveWindow?.packageName?.toString() in ShopRules.packages.values)
+            owner.bringForward(owner.packageName)
     }
 
     fun returnToApp(): Boolean {
@@ -99,7 +118,10 @@ object ShopBridge {
     }
     fun pause() = control("pause")
     fun resume() = control("resume")
-    fun cancel() { session?.job?.cancel() }
+    @Synchronized fun cancel() {
+        foreground = null
+        session?.job?.cancel()
+    }
 
     suspend fun scan(
         platform: String,
@@ -120,12 +142,14 @@ object ShopBridge {
         try {
             withContext(Dispatchers.Main.immediate) {
                 val owner = service ?: error("请先在系统无障碍设置中开启拾价前台核价")
-                check(session == null) { "已有前台核价任务正在执行" }
                 val scan = Scan(owner, currentCoroutineContext().job, platform, pkg, term, depth, allowCart,
                     status = { note -> withContext(caller) { status(note) } },
                     accept = { capture -> withContext(caller) { accept(capture) } })
-                current = scan
-                session = scan
+                synchronized(this@ShopBridge) {
+                    check(session == null && foreground == null) { "已有前台核价任务正在执行" }
+                    current = scan
+                    session = scan
+                }
                 try { scan.run() } finally {
                     withContext(NonCancellable) {
                         scan.dismiss()

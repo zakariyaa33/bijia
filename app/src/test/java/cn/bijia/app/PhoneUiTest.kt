@@ -7,6 +7,11 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.viewModelScope
+import cn.bijia.app.device.DeviceConfig
+import cn.bijia.app.device.LocalHttpStub
+import cn.bijia.app.device.LocalModel
+import cn.bijia.app.offline.ModelStore
+import cn.bijia.app.offline.modelPacks
 import cn.bijia.app.shop.ShopBridge
 import java.io.File
 import kotlinx.coroutines.cancel
@@ -127,7 +132,7 @@ class PhoneUiTest {
             .visible().performTextReplacement(value)
     }
 
-    @Test fun launchChooseDepthAndRequireAnExplicitConnection() {
+    @Test fun launchChooseDepthAndUseTheLocalModelBeforeAdvancedSettings() {
         checkHome()
         snapshot("home")
         button("发送").assertIsNotEnabled()
@@ -136,6 +141,8 @@ class PhoneUiTest {
         text("深度比价").assertIsDisplayed()
         text("PS5 光驱版").performClick()
         button("发送").assertIsEnabled().performClick()
+        text("选择本机模型").assertIsDisplayed()
+        text("高级设置").visible().performClick()
         text("连接与设置").assertIsDisplayed()
         assertDialogAllowsCapture()
         text("应用并发送").assertIsNotEnabled()
@@ -151,6 +158,28 @@ class PhoneUiTest {
         button("新对话").performClick()
         text("清除并新建").performClick()
         button("发送").assertIsNotEnabled()
+    }
+
+    @Test fun bundledFirstLaunchSkipsDownloadsAndCloudSetup() {
+        val app=ui.activity.application
+        val store=ModelStore(File(app.cacheDir,"bundled-test"),open={ error("unexpected network") },
+            asset={ error("permission must precede extraction") })
+        val agent=ui.runOnIdle { Agent(app,store) }
+        try {
+            ui.runOnIdle {
+                check(agent.localMode && agent.selectedPack==modelPacks.first())
+                check(agent.availablePacks==setOf(modelPacks.first().id))
+                agent.draft="PS5 光驱版"
+                agent.send()
+                check(agent.panel==Panel.LocalPermission && agent.draft=="PS5 光驱版")
+                check(agent.mode==Mode.Idle && agent.access.token.isBlank())
+            }
+        } finally { ui.runOnIdle { agent.viewModelScope.cancel() } }
+        button("切换本机模型").performClick()
+        text("选择本机模型").assertIsDisplayed()
+        ui.onNode(hasText("MiniCPM-V 4.7 1B") and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        text("Qwen3-VL 4B Instruct").assertIsDisplayed()
+        text("MiniCPM-V 4.7 35B-A3B").assertIsDisplayed()
     }
 
     @Test fun enterTwoRealFormRowsComparePerLitreAndFilter() {
@@ -189,6 +218,33 @@ class PhoneUiTest {
         button("关闭").performClick()
         button("返回对话").performClick()
         text("查看完整报告 · 2 条").assertExists()
+    }
+
+    @Test fun deviceSpecSelectionCarriesBetweenSummaryAndReport() {
+        ui.runOnIdle {
+            val agent=androidx.lifecycle.ViewModelProvider(ui.activity)[Agent::class.java]
+            val phone=Offer("京东","测试手机","甲店",1800.0,"128 GB",source="副屏采集")
+            agent.plan=Plan("测试手机","分型号比价")
+            agent.offers=listOf(phone,phone.copy(platform="淘宝",shop="乙店",price=1700.0),
+                phone.copy(spec="256 GB",price=2300.0))
+            agent.lines.add(Line("查看各规格报价"))
+            agent.reportAfter=agent.lines.lastIndex
+        }
+        text("128 GB · 2 条").visible()
+        text("¥1700").assertExists()
+        text("¥2300").assertDoesNotExist()
+        text("切换").performClick()
+        text("256 GB · 1 条").performClick()
+        text("¥2300").assertExists()
+        text("¥1700").assertDoesNotExist()
+        text("查看完整报告 · 3 条").performScrollTo().performClick()
+        text("256 GB · 1 条").assertIsDisplayed()
+        text("切换").performClick()
+        text("128 GB · 2 条").performClick()
+        text("¥2300").assertDoesNotExist()
+        button("返回对话").performClick()
+        text("128 GB · 2 条").visible()
+        text("¥1700").assertExists()
     }
 
     @Test fun couponCalculationIncludesExtraGoodsAndShipping() {
@@ -375,6 +431,112 @@ class PhoneUiTest {
     }
 
     @Test
+    @ConscryptMode(ConscryptMode.Mode.OFF)
+    fun screenKeysStayBoundToTheirPortsAndAreRemovedWhenDisabled() {
+        LoopbackResponses().use { fixture ->
+            connect(fixture)
+            awaitMessage(models(3))
+            val device=DeviceConfig(8080,"local-only-test-key",18765,"avs_test_0123456789abcdef")
+            button("启用副屏核价").visible().assertIsOff().performClick()
+            button("启用前台核价").assertIsNotEnabled()
+            text("应用设置").assertIsNotEnabled()
+            field(3,device.cpmToken)
+            field(5,device.screenToken)
+            text("旗舰 35B").assertIsSelected()
+            text("测试本机视觉模型").assertIsEnabled()
+            applySettings()
+            check(restoredAccess().device==device)
+
+            button("设置").performClick()
+            awaitMessage(models(3))
+            button("启用副屏核价").assertIsOn()
+            val fields=ui.onAllNodes(hasSetTextAction() and hasAnyAncestor(isDialog()))
+            for(index in listOf(1,3,5)) {
+                check(fields[index].fetchSemanticsNode().config[SemanticsProperties.EditableText].text.isEmpty())
+            }
+            text("应用设置").assertIsEnabled()
+            val mismatch="本机模型与所选的MiniCPM-V 4.7 Q3不一致，请检查加载的模型。"
+            LocalHttpStub { request ->
+                check(request.method=="GET" && request.path=="/v1/status" && request.body.isEmpty())
+                check(request.headers["authorization"]=="Bearer replacement")
+                LocalHttpStub.Reply("""{"ready":true,"model_id":"another-model"}""".toByteArray())
+            }.use { local ->
+                field(2,local.port.toString())
+                text("应用设置").assertIsNotEnabled()
+                text("测试本机视觉模型").assertIsNotEnabled()
+                field(3,"replacement")
+                text("测试本机视觉模型").visible().performClick()
+                awaitMessage(mismatch)
+            }
+            field(2,"8080")
+            text(mismatch).assertDoesNotExist()
+            text("应用设置").assertIsNotEnabled()
+            field(3,device.cpmToken)
+            text("应用设置").assertIsEnabled()
+            field(4,"18766")
+            text("应用设置").assertIsNotEnabled()
+            button("启用副屏核价").visible().performClick()
+            button("启用前台核价").assertIsNotEnabled()
+            applySettings()
+            val cloud=restoredAccess()
+            check(cloud.device==null && cloud.token==fixture.token)
+        }
+    }
+
+    @Test
+    @ConscryptMode(ConscryptMode.Mode.OFF)
+    fun localModelSwitchKeepsCloudSelectionAndClearsKeysBetweenServices() {
+        LoopbackResponses().use { fixture ->
+            connect(fixture)
+            awaitMessage(models(3))
+            button("选择模型").visible().performClick()
+            text("gpt-4.1-mini").performClick()
+            button("启用副屏核价").visible().performClick()
+            field(3,"fixture-mobi-key")
+            field(5,"avs_test_0123456789abcdef")
+            text("轻量 4B").visible().performClick().assertIsSelected()
+            applySettings()
+            val light=restoredAccess()
+            check(light.model=="gpt-4.1-mini" && light.device?.model==LocalModel.LIGHT)
+            check(light.device?.cpmToken=="fixture-mobi-key")
+
+            button("设置").performClick()
+            awaitMessage(models(3))
+            text("轻量 4B").visible().assertIsSelected()
+            text("旗舰 35B").visible().performClick()
+            text("测试本机视觉模型").assertIsEnabled()
+            text("迷你 1B").visible().performClick().assertIsSelected()
+            ui.onAllNodes(hasSetTextAction() and hasAnyAncestor(isDialog()))[3].performScrollTo()
+            text("本机视觉模型").assertIsDisplayed()
+            snapshot("local-models",dialog=true)
+            text("测试本机视觉模型").assertIsNotEnabled()
+            field(3,"fixture-mini-key")
+            text("应用设置").assertIsEnabled()
+            text("自定义").visible().performClick().assertIsSelected()
+            field(2,"local/vision-4b")
+            text("测试本机视觉模型").assertIsNotEnabled()
+            field(4,"fixture-custom-key")
+            field(2,fixture.token)
+            text("测试本机视觉模型").assertIsNotEnabled()
+            field(2,"local/vision-4b")
+            applySettings()
+            val custom=restoredAccess()
+            check(custom.model==light.model && custom.token==fixture.token)
+            check(custom.device==light.device?.copy(model=LocalModel.CUSTOM,
+                customId="local/vision-4b",cpmToken="fixture-custom-key"))
+
+            button("设置").performClick()
+            awaitMessage(models(3))
+            text("自定义").visible().assertIsSelected()
+            text("local/vision-4b").assertExists()
+            text("应用设置").assertIsEnabled()
+            text("轻量 4B").visible().performClick()
+            text("应用设置").assertIsNotEnabled()
+            text("测试本机视觉模型").assertIsNotEnabled()
+        }
+    }
+
+    @Test
     @Config(sdk = [35], qualifiers = "zh-rCN-w320dp-h640dp-port-night-xhdpi")
     fun smallScreenDarkThemeAndPrivacyControls() {
         checkHome()
@@ -383,10 +545,10 @@ class PhoneUiTest {
         button("设置").performClick()
         text("连接与设置").assertIsDisplayed()
         text("前台核价").performScrollTo().assertIsDisplayed()
-        ui.onNode(isToggleable()).assertIsOff().performClick()
+        button("启用前台核价").visible().assertIsOff().performClick()
         text("允许前台核价").assertIsDisplayed()
         text("不启用").performScrollTo().performClick()
-        ui.onNode(isToggleable()).assertIsOff()
+        button("启用前台核价").assertIsOff()
         button("关闭").performClick()
         checkHome()
     }

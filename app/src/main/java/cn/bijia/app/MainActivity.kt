@@ -139,10 +139,24 @@ fun Home(a:Agent) {
                     Spacer(Modifier.width(9.dp))
                     Brand(31)
                     Text("拾价",Modifier.padding(start=9.dp),fontSize=21.sp,color=ink,fontWeight=FontWeight.ExtraBold,letterSpacing=1.sp)
+                    if(welcome) {
+                        val label=when {
+                            !a.localMode -> "本机模型"
+                            a.selectedPack.id.contains("35b") -> "本机 35B"
+                            a.selectedPack.id.contains("4b") -> "本机 4B"
+                            else -> "本机 1B"
+                        }
+                        Row(Modifier.padding(start=10.dp).clip(round(18)).background(paper.copy(.88f))
+                            .clickable { focus.clearFocus(); a.panel=Panel.Models }.padding(horizontal=11.dp,vertical=8.dp),
+                            verticalAlignment=Alignment.CenterVertically) {
+                            Text(label,color=accent,fontSize=13.sp,fontWeight=FontWeight.SemiBold)
+                            Icon(Icons.Rounded.ExpandMore,"切换本机模型",Modifier.size(16.dp),tint=accent)
+                        }
+                    }
                 }
                 Spacer(Modifier.weight(1f))
                 if(a.steps.isNotEmpty()) RoundIcon(Icons.AutoMirrored.Rounded.ManageSearch,"执行记录"){ a.panel=Panel.Progress }
-                if(!welcome || a.draft.isNotBlank() || a.image!=null) {
+                if(a.mode!=Mode.Download && (!welcome || a.draft.isNotBlank() || a.image!=null)) {
                     RoundIcon(Icons.Rounded.PostAdd,"新对话") { focus.clearFocus(); a.panel=Panel.Fresh }
                 }
                 IconButton(onClick={ focus.clearFocus(); a.panel=Panel.Settings }) {
@@ -158,7 +172,11 @@ fun Home(a:Agent) {
                     else -> Conversation(a)
                 }
             }
-            if(a.mode!=Mode.Idle) LiveTask(a)
+            if(a.mode==Mode.Download) {
+                TextButton({ a.panel=Panel.Models },Modifier.fillMaxWidth()) {
+                    Text("正在下载模型 · ${(a.downloadProgress*100).toInt()}%   查看进度")
+                }
+            } else if(a.mode!=Mode.Idle) LiveTask(a)
             if(!welcome) Composer(a)
         }
         SnackbarHost(snack,Modifier.align(Alignment.BottomCenter).padding(bottom=100.dp))
@@ -168,8 +186,10 @@ fun Home(a:Agent) {
 
 @Composable
 fun Thumb(bytes:ByteArray?,modifier:Modifier, fit:Boolean=false) {
-    val bmp by produceState<ImageBitmap?>(null,bytes,fit) {
-        value=withContext(Dispatchers.Default) {
+    // A different offer must never display the previous offer's image while it decodes.
+    var bmp by remember(bytes,fit) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(bytes,fit) {
+        bmp=withContext(Dispatchers.Default) {
             bytes?.let { BitmapFactory.decodeByteArray(it,0,it.size,BitmapFactory.Options().apply {
                 inSampleSize=if(fit) 1 else 4
             })?.asImageBitmap() }
@@ -231,7 +251,7 @@ internal fun Composer(a:Agent, hero:Boolean=false) {
     val pick=rememberLauncherForActivityResult(ActivityResultContracts.GetContent()){ it?.let(a::pick) }
     val focus=LocalFocusManager.current
     var menu by remember { mutableStateOf(false) }
-    val ready=(a.draft.isNotBlank() || a.image!=null) && !a.busyImage
+    val ready=(a.draft.isNotBlank() || a.image!=null) && !a.busyImage && a.mode!=Mode.Download
     val shape=round(if(hero) 26 else 22)
     val frame=if(hero) Modifier else Modifier.padding(horizontal=14.dp,vertical=10.dp)
     Surface(frame.fillMaxWidth().shadow(if(hero) 17.dp else 8.dp,shape,
@@ -252,6 +272,7 @@ internal fun Composer(a:Agent, hero:Boolean=false) {
                         a.busyImage -> "正在处理图片…"
                         a.mode!=Mode.Idle -> "补充条件，调整本次任务…"
                         a.image!=null -> "补充商品要求（可选）"
+                        a.localMode && a.access.token.isBlank() -> "输入商品名或型号"
                         a.lines.isEmpty() -> "输入商品名，或粘贴商品链接"
                         else -> "继续追问或修改比价条件"
                     },color=soft.copy(alpha=.88f),fontSize=if(hero) 16.sp else 15.sp)

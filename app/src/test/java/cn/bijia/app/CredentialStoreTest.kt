@@ -2,6 +2,8 @@ package cn.bijia.app
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
+import cn.bijia.app.device.DeviceConfig
+import cn.bijia.app.device.LocalModel
 import java.security.KeyStore
 import java.util.UUID
 import org.junit.Assert.*
@@ -51,6 +53,35 @@ class CredentialStoreTest {
         assertFalse(environment.connectionFile.exists())
         assertEquals(0,environment.keyCount)
         assertNull(store().restore())
+    }
+
+    @Test fun savedLocalKeysAreEncryptedAndCanBeRemovedWithoutLosingTheCloudConnection() {
+        val cloud=Access(UUID.randomUUID().toString(),"test-model","https://relay.example/v1/responses")
+        val device=DeviceConfig(8080,UUID.randomUUID().toString(),18765,"avs_test_0123456789abcdef")
+        val combined=cloud.copy(device=device)
+        store().save(cloud)
+        assertNull(store().restore()!!.device)
+        store().save(combined)
+        assertEquals(combined,store().restore())
+        val bytes=environment.connectionFile.readBytes().toString(Charsets.ISO_8859_1)
+        for(secret in listOf(device.cpmToken,device.screenToken,cloud.token)) {
+            assertFalse(bytes.contains(secret))
+            assertFalse(combined.toString().contains(secret))
+            assertFalse(device.toString().contains(secret))
+        }
+        for(secret in listOf(device.cpmToken,device.screenToken)) {
+            assertThrows(IllegalArgumentException::class.java) { store().save(combined.copy(token=secret)) }
+            assertEquals(combined,store().restore())
+        }
+        for(chosen in listOf(device.copy(model=LocalModel.LIGHT),
+            device.copy(model=LocalModel.CUSTOM,customId="local/minicpm-small:Q4"))) {
+            val switched=combined.copy(device=chosen)
+            store().save(switched)
+            assertEquals(switched,store().restore())
+            assertFalse(environment.connectionFile.readBytes().toString(Charsets.ISO_8859_1).contains(chosen.modelId))
+        }
+        store().save(cloud)
+        assertEquals(cloud,store().restore())
     }
 
     @Test fun corruptedOrTruncatedDataCannotBecomeAConnection() {
