@@ -1,5 +1,6 @@
 package cn.bijia.app.device
 
+import cn.bijia.app.Offer
 import cn.bijia.app.Plan
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -7,6 +8,50 @@ import org.junit.Test
 import java.io.IOException
 
 class SearchTest {
+    @Test fun explicitBarWinsOverButtonAndMustLeadToEditableField()=runBlocking {
+        val shop=Shop(page(field(1,"搜索栏"),field(2,"搜索",x=940)))
+        val failure=shop.search()
+        assertTrue(failure?.message.orEmpty().contains("未找到可输入的搜索框"))
+        assertEquals(listOf("tap 1"),shop.calls)
+    }
+
+    @Test fun deniedSearchCannotTapOrTypeEvenWithAnObviousTarget()=runBlocking {
+        for(home in listOf(page(field(7,"搜索栏")),page(input.copy(focused=true)))) {
+            val shop=Shop(home)
+            assertTrue(shop.search("""{"n":0}""") is IOException)
+            assertTrue(shop.calls.isEmpty())
+        }
+    }
+
+    private suspend fun restoredOffers(price:String,allowRejection:Boolean=false):List<Offer> {
+        val shop=Shop(page(field(1,query),field(2,"综合"),field(3,"筛选"),
+            field(4,"手机 A 128GB").copy(card=1,y=930),field(5,"¥1299").copy(card=1,y=1010),
+            field(6,"¥0.99").copy(card=2,y=1010)))
+        val offers=mutableListOf<Offer>()
+        var reads=0
+        val visit=ShopVisit("京东",Plan(query,""),shop,{ prompt,_ ->
+            assertFalse(prompt.startsWith("选择搜索入口"))
+            reads++
+            """{"1":{"price":"$price","spec":"128GB"}}"""
+        },{},{},{})
+        try {
+            visit.collect("快速") { item,_ -> offers.addAll(item.listing.offers) }
+        } catch(e:IOException) {
+            if(!allowRejection) throw e
+        }
+        assertTrue(reads>0)
+        assertTrue(shop.calls.isEmpty())
+        return offers
+    }
+
+    @Test fun sameQueryOnAResultPageCanSupplyOnlyItsOwnCards()=runBlocking {
+        assertEquals(1299.0,restoredOffers("1299").single().price,0.0)
+    }
+
+    @Test fun priceReadFromAnotherCardIsRejected()=runBlocking {
+        assertTrue(restoredOffers("0.99",allowRejection=true).isEmpty())
+    }
+
     private val query="手机 A"
     private val pkg="com.jingdong.app.mall"
     private fun field(n:Int,text:String,editable:Boolean=false,focus:Boolean=false,x:Int=260,ocr:Boolean=false)=
@@ -46,12 +91,21 @@ class SearchTest {
             throw submitted
         }
         override suspend fun back():VScreenFrame=error("Must not leave home")
-        override suspend fun swipe(up:Boolean):VScreenFrame=error("Unexpected swipe")
+        override suspend fun swipe(up:Boolean):VScreenFrame=current
         override suspend fun release()=Unit
 
-        suspend fun search():Throwable? {
-            val visit=ShopVisit("京东",Plan(query,"国行"),this,{_,_ -> error("Unexpected model request") },{},{},{})
-            return runCatching { visit.collect("快速") { _,_ -> } }.exceptionOrNull()
+        suspend fun search(answer:String="""{"n":1}"""):Throwable? {
+            var choices=0
+            val visit=ShopVisit("京东",Plan(query,"国行"),this,{ prompt,image ->
+                assertTrue(prompt.startsWith("选择搜索入口"))
+                assertTrue(image.isEmpty())
+                assertTrue(calls.isEmpty())
+                choices++
+                answer
+            },{},{},{})
+            val failure=runCatching { visit.collect("快速") { _,_ -> fail("Unexpected listing") } }.exceptionOrNull()
+            assertEquals(1,choices)
+            return failure
         }
     }
 

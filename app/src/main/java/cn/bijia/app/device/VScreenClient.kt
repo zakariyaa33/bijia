@@ -12,7 +12,9 @@ internal class ScreenInterrupted(message:String):IOException(message)
 
 internal data class VScreenElement(
     val n: Int, val text: String, val x: Int, val y: Int, val clickable: Boolean,
-    val editable: Boolean = false, val focused: Boolean = false, val source: String = ""
+    val editable: Boolean = false, val focused: Boolean = false, val source: String = "",
+    val card: Int = 0, val left: Int = 0, val top: Int = 0, val right: Int = 0, val bottom: Int = 0,
+    val selected: Boolean = false
 )
 
 internal data class VScreenFrame(
@@ -22,7 +24,15 @@ internal data class VScreenFrame(
     val text: String = elements.map { it.text }.filter { it.isNotBlank() }.joinToString("\n")
 }
 
+internal fun VScreenFrame.visualGrid(query:String?):Boolean =
+    app==platforms["拼多多"] && !query.isNullOrBlank() && elements.none { it.editable } &&
+        elements.any { it.text==query && it.y < height*.15 } &&
+        listOf("综合","销量","筛选").all { title -> elements.any { it.text==title && it.y < height*.25 } }
+
 internal interface Screen {
+    val supportsLiveDetails:Boolean get()=false
+    suspend fun openCard(frame:VScreenFrame,card:Int):VScreenFrame = fail("当前副屏不支持打开商品卡片")
+    suspend fun readCards(frame:VScreenFrame):VScreenFrame = frame
     suspend fun launch(pkg: String): VScreenFrame
     suspend fun look(): VScreenFrame
     suspend fun capture(frame: VScreenFrame): VScreenFrame = frame

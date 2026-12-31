@@ -29,6 +29,10 @@ internal class DeviceRun(
         private val items=linkedMapOf<String,Product>()
         val listings get()=items.values.map { it.listing }
         val attempted=mutableSetOf<Recheck>()
+        val attemptedDetails=mutableSetOf<String>()
+        val detailIds get()=items.filterValues { item ->
+            item.card.isNotBlank() && item.listing.offers.any { it.source==LISTING_SOURCE }
+        }.keys
 
         private suspend fun visit(platform:String, block:suspend (ShopVisit)->Unit) {
             checkpoint()
@@ -36,7 +40,7 @@ internal class DeviceRun(
                 val session=screen()
                 try {
                     val shop=ShopVisit(platform,plan,session,infer,checkpoint,{ log("$platform · $it") },settle)
-                    if(withTimeoutOrNull(180_000) { block(shop); true }==null) log("$platform · 采集超时")
+                    if(withTimeoutOrNull(240_000) { block(shop); true }==null) log("$platform · 采集超时")
                 } finally {
                     withContext(NonCancellable) {
                         try { session.release() } catch(_:Exception) { log("$platform · 未能正常结束本次查价") }
@@ -55,14 +59,26 @@ internal class DeviceRun(
                 log("$platform · "+(reason ?: "本机采集失败"))
             }
         }
-        suspend fun search(platform:String) {
+        private fun save(platform:String,item:Product,jpeg:ByteArray) {
+            val l=item.listing
+            if(l.platform!=platform || l.id.isBlank() || l.id in items) fail("商品编号重复或来源不符")
+            val offers=l.offers.map { record(it,jpeg) }
+            items[l.id]=item.copy(listing=l.copy(offers=offers))
+            log("$platform · 记录 ${offers.size} 条报价，可选规格 ${l.options.size} 项")
+        }
+
+        suspend fun search(platform:String,direct:(suspend (Plan,Guidance)->String)?=null) {
             visit(platform) { shop ->
-                shop.collect(depth) { item,jpeg ->
-                    val l=item.listing
-                    val offers=l.offers.map { record(it,jpeg) }
-                    items[l.id]=item.copy(listing=l.copy(offers=offers))
-                    log("$platform · 记录 ${offers.size} 条报价，可选规格 ${l.options.size} 项")
-                }
+                shop.collect(depth,direct) { item,jpeg -> save(platform,item,jpeg) }
+            }
+        }
+
+        suspend fun details(id:String) {
+            if(id !in detailIds || !attemptedDetails.add(id)) fail("本轮无法再查看该商品详情")
+            val item=items.getValue(id)
+            visit(item.listing.platform) { shop ->
+                val (detail,jpeg)=shop.inspectDetails(item)
+                save(item.listing.platform,detail,jpeg)
             }
         }
 
@@ -81,22 +97,22 @@ internal class DeviceRun(
         }
     }
 
-    // Each successful instruction consumes one platform or one of six distinct checks.
+    // Each instruction consumes a platform, one of three detail visits, or one of six variant checks.
     // Release the shopping window before waiting for the next cloud round trip.
-    suspend fun guided(
+    suspend fun <T> guided(
         plan:Plan, targets:List<String>, depth:String,
         direct:suspend (Plan,Guidance)->String,
-        review:suspend (Plan,List<Listing>)->String,
+        review:suspend (Plan,List<Listing>)->T,
         progress:(String)->Unit = {}
-    ):String {
+    ):T {
         val pending=targets.distinct().toMutableList()
         if(pending.isEmpty() || pending.any { it !in platforms }) fail("请选择支持的商城。")
         val visited=mutableListOf<String>()
         val batch=Batch(plan,depth)
         while(true) {
             checkpoint()
-            val turn=Guidance(pending,visited.toList(),batch.listings,batch.attempted)
-            if(turn.readyToCompare) break
+            val turn=Guidance(pending,visited.toList(),batch.listings,batch.attempted,
+                batch.detailIds,batch.attemptedDetails)
             log("GPT 正在根据已查结果安排下一步")
             val step=turn.resolve(direct(plan,turn))
             checkpoint()
@@ -104,9 +120,15 @@ internal class DeviceRun(
                 is NextStep.Search -> {
                     progress(step.platform)
                     log("GPT 指派本机搜索 · ${step.platform}")
-                    batch.search(step.platform)
+                    batch.search(step.platform,direct)
                     pending.remove(step.platform)
                     visited.add(step.platform)
+                }
+                is NextStep.Details -> {
+                    val platform=batch.listings.single { it.id==step.id }.platform
+                    progress(platform)
+                    log("GPT 指派本机查看详情 · $platform · ${step.id}")
+                    batch.details(step.id)
                 }
                 is NextStep.Inspect -> {
                     val platform=batch.listings.single { it.id==step.check.id }.platform
@@ -114,7 +136,10 @@ internal class DeviceRun(
                     log("GPT 指派本机补查 · $platform · ${step.check.option}")
                     batch.inspect(step.check)
                 }
-                NextStep.Compare -> break
+                NextStep.Compare -> {
+                    log("GPT 决定结束采集并比较本轮报价")
+                    break
+                }
             }
         }
         checkpoint()

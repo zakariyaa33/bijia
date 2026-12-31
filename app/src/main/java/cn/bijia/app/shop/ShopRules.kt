@@ -11,7 +11,7 @@ internal object ShopRules {
     )
 
     val searchHint = Regex("搜索|搜一搜|搜商品|找商品|search", RegexOption.IGNORE_CASE)
-    val submitSearch = setOf("搜索", "搜一搜", "搜商品", "搜 索")
+    val submitSearch = setOf("搜索", "搜一搜", "搜商品", "搜 索", "搜索 按钮")
     val addToCart = setOf("加入购物车", "加入购物袋", "加购")
     val freeCoupon = setOf("免费领券", "免费领取优惠券", "免费领优惠券", "免费领店铺券")
     val skuOpen = setOf("选择规格", "选择型号", "选择商品规格", "选择颜色分类")
@@ -87,6 +87,17 @@ internal object ShopRules {
         val text = norm(title)
         val terms = query.lowercase().split(Regex("""[\s,，、;；/]+""")).map(::norm).filter { it.isNotBlank() }
         return terms.isNotEmpty() && terms.all { it in text }
+    }
+
+    // Some full product titles separate two overlapping terms, e.g.
+    // "手撕肉脯 ... 猪肉". Both must occur in the same title. Search,
+    // result card identity, selected option and price checks remain exact.
+    fun matchesDetail(title:String,query:String):Boolean {
+        if(matches(title,query)) return true
+        val key=query.trim()
+        if(key.length!=3 || !key.all { it in '\u4e00'..'\u9fff' }) return false
+        val text=norm(title)
+        return key.take(2) in text && key.takeLast(2) in text
     }
 
     fun stage(text: String): String? = when {

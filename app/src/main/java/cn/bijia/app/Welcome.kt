@@ -54,13 +54,13 @@ internal fun Welcome(a:Agent) {
         val inset=if(compact) 16.dp else 21.dp
         val scroll=rememberScrollState()
         val heroSize=if(compact) 114.dp else (maxWidth*.42f).coerceAtMost(174.dp)
+        val textLimit=(maxWidth-inset*2).coerceAtLeast(0.dp)*.7f
         val headline=if(compact) 30 else 38
         Column(Modifier.fillMaxWidth().verticalScroll(scroll).padding(horizontal=inset)) {
             if(!tiny) {
                 Spacer(Modifier.height(if(compact) 5.dp else 21.dp))
-                Box(Modifier.fillMaxWidth(),contentAlignment=Alignment.CenterStart) {
-                    Artwork(sheet,0,Modifier.align(Alignment.CenterEnd).offset(x=6.dp,y=(-4).dp).size(heroSize))
-                    Column(Modifier.padding(start=3.dp,top=6.dp,bottom=6.dp)) {
+                Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+                    Column(Modifier.widthIn(max=textLimit).padding(start=3.dp,top=6.dp,bottom=6.dp)) {
                         Text("今天想买",fontWeight=FontWeight.ExtraBold,fontSize=headline.sp,
                             lineHeight=(headline+6).sp,letterSpacing=.5.sp,color=ink)
                         Text("点什么？",fontWeight=FontWeight.ExtraBold,fontSize=headline.sp,
@@ -68,14 +68,16 @@ internal fun Welcome(a:Agent) {
                         Spacer(Modifier.height(if(compact) 7.dp else 12.dp))
                         Text("淘宝、京东、拼多多一起比",fontSize=if(compact) 12.sp else 14.sp,color=soft)
                     }
+                    Box(Modifier.weight(1f).padding(start=6.dp),contentAlignment=Alignment.CenterEnd) {
+                        Artwork(sheet,0,Modifier.widthIn(max=heroSize).fillMaxWidth().aspectRatio(1f))
+                    }
                 }
                 Spacer(Modifier.height(if(compact) 10.dp else 18.dp))
             } else Spacer(Modifier.height(6.dp))
             Composer(a,hero=true)
             Spacer(Modifier.height(if(compact) 15.dp else 30.dp))
             Row(Modifier.fillMaxWidth().heightIn(min=44.dp).padding(horizontal=3.dp),verticalAlignment=Alignment.CenterVertically) {
-                Text("试试这样问",color=ink,fontSize=if(compact) 16.sp else 18.sp,fontWeight=FontWeight.Bold)
-                Spacer(Modifier.weight(1f))
+                Text("试试这样问",Modifier.weight(1f),color=ink,fontSize=if(compact) 16.sp else 18.sp,fontWeight=FontWeight.Bold)
                 Row(Modifier.clip(round(12)).clickable { a.panel=Panel.Manual }.padding(vertical=12.dp),
                     verticalAlignment=Alignment.CenterVertically) {
                     Icon(Icons.Rounded.EditNote,null,Modifier.size(18.dp),tint=accent)

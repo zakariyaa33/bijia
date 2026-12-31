@@ -13,7 +13,8 @@ const val defaultModel = "gpt-5.4-mini"
 
 data class Plan(
     val query:String, val spec:String, val question:String="", val depth:String="标准",
-    val unit:String="", val constraints:String="", val intent:String="compare"
+    val unit:String="", val constraints:String="", val intent:String="compare", val openDetails:Boolean=false,
+    val requireVariantSwitch:Boolean=false
 )
 
 data class Offer(

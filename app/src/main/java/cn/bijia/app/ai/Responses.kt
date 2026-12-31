@@ -24,7 +24,7 @@ internal fun json(vararg fields: Pair<String, Any>): JSONObject =
 internal fun JSONArray?.objects(): List<JSONObject> =
     if (this == null) emptyList() else List(length()) { optJSONObject(it) }.filterNotNull()
 
-internal data class Reply(val content: String, val sources: Set<String>) {
+internal data class Reply(val content: String, val sources: Set<String>, val receipt: String = "") {
     fun data(): JSONObject {
         val start = content.indexOf('{')
         val end = content.lastIndexOf('}')
@@ -37,6 +37,17 @@ internal data class Reply(val content: String, val sources: Set<String>) {
         }
         throw IOException("未能解析模型返回的商品信息，请重试或切换模型。")
     }
+}
+
+// Only the service response can identify the actual model. Never echo arbitrary proxy
+// fields, the requested alias, prompt text, or a full response ID into the activity log.
+private val modelName = Regex("""gpt-[0-9]{1,2}(?:\.[0-9]{1,2})?o?(?:-(?:mini|nano|pro|chat|latest|turbo|astra))*(?:-\d{4}-\d{2}-\d{2})?""")
+private val responseId = Regex("""resp_[A-Za-z0-9]{12,128}""")
+
+private fun receipt(body: JSONObject): String {
+    val name = body.optString("model").takeIf(modelName::matches) ?: "接口未标明 GPT 型号"
+    val id = body.optString("id").takeIf(responseId::matches) ?: return name
+    return "$name · 回执 …" + id.takeLast(8)
 }
 
 /** Responses returns an ordered mix of tool calls, reasoning and final messages. */
@@ -74,7 +85,7 @@ internal fun readReply(body: JSONObject): Reply {
     }
     if (text.isBlank()) throw ModelProblem("模型未返回可用结果，请重试。")
     sources.remove("")
-    return Reply(text.toString().trim(), if (searched) sources else emptySet())
+    return Reply(text.toString().trim(), if (searched) sources else emptySet(), receipt(body))
 }
 
 /** No automatic redirects. No blocking socket calls on the activity or accessibility thread. */

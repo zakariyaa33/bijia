@@ -16,6 +16,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -673,6 +674,28 @@ class PhoneUiTest {
         }
     }
 
+    @Test
+    @Config(sdk = [35], qualifiers = "zh-rCN-w320dp-h510dp-port-xhdpi", fontScale = 1.3f)
+    fun narrowManualDialogStacksQuantityAndScrollsTheWholeActionAboveTheBottom() {
+        text("手动记价").visible().performClick()
+        field(0,"猪肉脯")
+        field(3,"19.9")
+        field(4,"250")
+        field(5,"克")
+        val inputs=ui.onAllNodes(hasSetTextAction() and hasAnyAncestor(isDialog()))
+        val unit=inputs[5].performScrollTo().assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val count=inputs[4].assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        check(count.bottom<=unit.top && count.width==unit.width)
+        val action=text("加入比价报告").performScrollTo().assertIsDisplayed().assertIsEnabled()
+        val bounds=action.fetchSemanticsNode().boundsInRoot
+        val height=ui.runOnIdle { checkNotNull(ShadowDialog.getLatestDialog().window).decorView.height }
+        check(bounds.bottom<=height-with(ui.density) { 20.dp.toPx() })
+        text("记录同款报价").assertIsDisplayed()
+        snapshot("manual-narrow",dialog=true)
+        action.performClick()
+        text("记录同款报价").assertDoesNotExist()
+    }
+
     @Test fun enterTwoRealFormRowsComparePerLitreAndFilter() {
         text("手动记价").performClick()
         text("加入比价报告").assertIsNotEnabled()
@@ -1068,6 +1091,38 @@ class PhoneUiTest {
         } finally {
             store.remove(pack)
         }
+    }
+
+    @Test
+    @Config(sdk = [35], qualifiers = "zh-rCN-w288dp-h720dp-port-xhdpi", fontScale = 1.6f)
+    fun narrowWindowAndLargeTextKeepTrailingButtonsUsableAfterTyping() {
+        ui.onNode(hasSetTextAction()).performTextReplacement("猪肉脯")
+        button("切换本机模型").assertIsDisplayed()
+        val fresh=button("新对话").assertIsDisplayed().assertWidthIsAtLeast(40.dp).fetchSemanticsNode().boundsInRoot
+        val settings=button("设置").assertIsDisplayed().assertWidthIsAtLeast(40.dp).fetchSemanticsNode().boundsInRoot
+        check(fresh.right<=settings.left)
+        val depth=text("智能比价").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val send=button("发送").assertIsDisplayed().assertIsEnabled().assertWidthIsAtLeast(44.dp)
+            .fetchSemanticsNode().boundsInRoot
+        check(depth.right<=send.left)
+        snapshot("narrow-large-text")
+        openSettings()
+    }
+
+    @Test
+    @Config(sdk = [35], qualifiers = "zh-rCN-w840dp-h220dp-land-xhdpi")
+    fun shortWideWindowCentersContentAndLetsChatComposerScrollToSend() {
+        val root=ui.onRoot().fetchSemanticsNode().boundsInRoot
+        val settings=button("设置").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        check(root.right-settings.right>=with(ui.density) { 80.dp.toPx() })
+        ui.runOnIdle {
+            ViewModelProvider(ui.activity)[Agent::class.java].apply {
+                lines.add(Line("猪肉脯",true))
+                draft="第一行\n第二行\n第三行\n第四行"
+            }
+        }
+        button("发送").performScrollTo().assertIsDisplayed().assertIsEnabled().assertHeightIsAtLeast(44.dp)
+        snapshot("landscape-composer")
     }
 
     @Test

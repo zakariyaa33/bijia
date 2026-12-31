@@ -16,6 +16,7 @@ import androidx.compose.ui.draw.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -142,24 +143,31 @@ fun Home(a:Agent) {
         drawRect(Brush.radialGradient(listOf(halo,halo.copy(alpha=0f)),Offset(size.width*.86f,153.dp.toPx()),266.dp.toPx()))
     }).safeDrawingPadding().imePadding(),contentAlignment=Alignment.TopCenter) {
         Column(Modifier.widthIn(max=680.dp).fillMaxSize()) {
-            Row(Modifier.fillMaxWidth().padding(horizontal=12.dp).height(60.dp),verticalAlignment=Alignment.CenterVertically) {
-                if(a.seeingReport) {
-                    RoundIcon(Icons.Rounded.ChevronLeft,"返回对话"){ a.seeingReport=false }
-                    Text("比价报告",fontSize=19.sp,color=ink,fontWeight=FontWeight.Bold)
-                } else {
-                    Spacer(Modifier.width(9.dp))
-                    Brand(31)
-                    Text("拾价",Modifier.padding(start=9.dp),fontSize=21.sp,color=ink,fontWeight=FontWeight.ExtraBold,letterSpacing=1.sp)
-                    if(welcome) {
-                        Row(Modifier.padding(start=10.dp).clip(round(18)).background(paper.copy(.88f))
-                            .clickable { focus.clearFocus(); a.panel=Panel.Models }.padding(horizontal=11.dp,vertical=8.dp),
-                            verticalAlignment=Alignment.CenterVertically) {
-                            Text("本机模型",color=accent,fontSize=13.sp,fontWeight=FontWeight.SemiBold)
-                            Icon(Icons.Rounded.ExpandMore,"切换本机模型",Modifier.size(16.dp),tint=accent)
+            Row(Modifier.fillMaxWidth().padding(horizontal=12.dp).heightIn(min=60.dp),verticalAlignment=Alignment.CenterVertically) {
+                // Reserve the action buttons first, including those that appear after typing.
+                Row(Modifier.weight(1f),verticalAlignment=Alignment.CenterVertically) {
+                    if(a.seeingReport) {
+                        RoundIcon(Icons.Rounded.ChevronLeft,"返回对话"){ a.seeingReport=false }
+                        Text("比价报告",fontSize=19.sp,color=ink,fontWeight=FontWeight.Bold)
+                    } else {
+                        Spacer(Modifier.width(9.dp))
+                        Brand(31)
+                        Text("拾价",Modifier.padding(start=9.dp),fontSize=21.sp,color=ink,fontWeight=FontWeight.ExtraBold,letterSpacing=1.sp)
+                        if(welcome) BoxWithConstraints(Modifier.padding(start=10.dp)) {
+                            val openModels={ focus.clearFocus(); a.panel=Panel.Models }
+                            val labelWidth=with(LocalDensity.current) { 13.sp.toDp()*4 }
+                            if(maxWidth<labelWidth+40.dp) {
+                                RoundIcon(Icons.Rounded.Memory,"切换本机模型",openModels)
+                            } else {
+                                Row(Modifier.clip(round(18)).background(paper.copy(.88f)).clickable(onClick=openModels)
+                                    .padding(horizontal=11.dp,vertical=8.dp),verticalAlignment=Alignment.CenterVertically) {
+                                    Text("本机模型",color=accent,fontSize=13.sp,fontWeight=FontWeight.SemiBold)
+                                    Icon(Icons.Rounded.ExpandMore,"切换本机模型",Modifier.size(16.dp),tint=accent)
+                                }
+                            }
                         }
                     }
                 }
-                Spacer(Modifier.weight(1f))
                 if(a.steps.isNotEmpty()) RoundIcon(Icons.AutoMirrored.Rounded.ManageSearch,"执行记录"){ a.panel=Panel.Progress }
                 if(a.mode!=Mode.Download && (!welcome || a.draft.isNotBlank() || a.image!=null)) {
                     RoundIcon(Icons.Rounded.PostAdd,"新对话") { focus.clearFocus(); a.panel=Panel.Fresh }
@@ -315,7 +323,9 @@ internal fun Composer(a:Agent, hero:Boolean=false) {
     Surface(frame.fillMaxWidth().shadow(if(hero) 17.dp else 8.dp,shape,
         ambientColor=Color(0xFF7887DD),spotColor=Color(0xFF7A8BEC)),color=paper,shape=shape,
         border=BorderStroke(1.dp,if(hero) accent.copy(.16f) else line)) {
-        Column(Modifier.padding(12.dp,if(hero) 14.dp else 7.dp,12.dp,10.dp)) {
+        // The welcome screen already scrolls. The chat composer can run out of room above the IME.
+        val content=if(hero) Modifier else Modifier.verticalScroll(rememberScrollState())
+        Column(content.padding(12.dp,if(hero) 14.dp else 7.dp,12.dp,10.dp)) {
             if(a.image!=null) {
                 Row(verticalAlignment=Alignment.CenterVertically) {
                     Thumb(a.image,Modifier.size(56.dp).clip(round(12)))
@@ -345,11 +355,13 @@ internal fun Composer(a:Agent, hero:Boolean=false) {
                     }
                 }
                 Spacer(Modifier.width(4.dp))
-                Box {
+                BoxWithConstraints(Modifier.weight(1f).padding(end=6.dp)) {
+                    val compact=maxWidth<with(LocalDensity.current) { 13.sp.toDp()*4+68.dp }
                     Row(Modifier.clip(round(20)).background(mist)
-                        .clickable { menu=true }.padding(12.dp,9.dp),verticalAlignment=Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.AutoAwesome,null,Modifier.size(15.dp),tint=accent)
-                        Text(a.depth+"比价",Modifier.padding(horizontal=6.dp),fontSize=13.sp,fontWeight=FontWeight.SemiBold,color=accent)
+                        .clickable { menu=true }.padding(if(compact) 6.dp else 12.dp,9.dp),verticalAlignment=Alignment.CenterVertically) {
+                        if(!compact) Icon(Icons.Rounded.AutoAwesome,null,Modifier.size(15.dp),tint=accent)
+                        Text(a.depth+"比价",Modifier.weight(1f,fill=false).padding(horizontal=if(compact) 4.dp else 6.dp),
+                            maxLines=1,overflow=TextOverflow.Ellipsis,fontSize=13.sp,fontWeight=FontWeight.SemiBold,color=accent)
                         Icon(Icons.Rounded.ExpandMore,null,Modifier.size(15.dp),tint=soft)
                     }
                     DropdownMenu(expanded=menu,onDismissRequest={ menu=false }) {
@@ -359,7 +371,6 @@ internal fun Composer(a:Agent, hero:Boolean=false) {
                         }
                     }
                 }
-                Spacer(Modifier.weight(1f))
                 FilledIconButton(onClick={ focus.clearFocus(); a.send() },enabled=ready,modifier=Modifier.size(46.dp),
                     colors=IconButtonDefaults.filledIconButtonColors(containerColor=Color(0xFF3040EB),contentColor=Color.White,
                         disabledContainerColor=Color(0xFF6370FA),disabledContentColor=Color.White)) {

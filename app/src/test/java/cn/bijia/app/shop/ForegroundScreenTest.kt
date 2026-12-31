@@ -51,9 +51,199 @@ class ForegroundScreenTest {
         setBoundsInScreen(Rect(120, 210, 300, 300))
     }, label, null)
 
-    private fun page(vararg widgets: Widget, field: Widget? = null, written: Boolean = false): ForegroundPage {
-        val window = ShopWindow(owner, pkg, "", false) { true }
-        return ForegroundPage(window.Page(widgets.toList(), 1), Rect(100, 200, 1100, 2200), pkg, field, written)
+    private fun page(vararg widgets: Widget, field: Widget? = null, written: Boolean = false,
+                     shop: String = pkg): ForegroundPage {
+        val window = ShopWindow(owner, shop, "", false) { true }
+        return ForegroundPage(window.Page(widgets.toList(), 1), Rect(100, 200, 1100, 2200), shop, field, written)
+    }
+
+    private fun child(parent: Widget, label: String, bounds: Rect, clickable: Boolean = true): Widget {
+        val shop = parent.node.packageName
+        val node = button(label).node.apply {
+            packageName = shop
+            viewIdResourceName = "$shop:id/content"
+            isClickable = clickable
+            setBoundsInScreen(bounds)
+        }
+        return Widget(node, label, parent).also { parent.children.add(it) }
+    }
+
+    @Test fun onlyVisibleSelectedOrCheckedVariantsAreMarkedSelected() {
+        val selected=button("香辣").apply { node.isSelected=true }
+        val checked=button("原味").apply { node.isCheckable=true; node.isChecked=true }
+        val unselected=button("蜜汁").apply { node.isCheckable=true }
+        val choices=page(selected,checked,unselected).frame.elements
+        assertEquals(listOf(true,true,false),choices.map { it.selected })
+    }
+
+    @Test fun separateStoreAndCartButtonsNeverReceiveTheJdProductAction() {
+        val filters=button("综合 筛选")
+        val row=button("").apply { node.setBoundsInScreen(Rect(100,700,1100,1100)) }
+        val title=child(row,"猪肉脯 100g ¥12.90",Rect(125,700,1100,1098),clickable=false)
+        val store=child(row,"旗舰店",Rect(500,1040,900,1100))
+        val cart=child(row,"加购物车",Rect(960,880,1080,1000))
+        val result=page(filters,row,title,store,cart)
+        val id=result.frame.elements.single { "猪肉脯" in it.text }.card
+        assertTrue(id>0)
+        assertSame(row,result.productButton(id,"猪肉脯"))
+        val second=child(row,"猪肉脯 ¥18.90",Rect(125,700,1100,1098),clickable=false)
+        val ambiguous=page(filters,row,title,store,cart,second)
+        assertThrows(IOException::class.java) { ambiguous.productButton(id,"猪肉脯") }
+    }
+
+    @Test fun onlySufficientlyVisibleImageAreaMayReceiveAGridTap() {
+        val bounds=Rect(0,0,900,2000)
+        val area=productPhoto(Rect(0,190,450,810),bounds)
+        assertTrue(Rect(0,400,450,640).contains(area))
+        assertEquals(225,area.centerX())
+        assertThrows(IOException::class.java) { productPhoto(Rect(0,0,450,620),bounds) }
+        assertThrows(IOException::class.java) { productPhoto(Rect(-300,550,150,1170),bounds) }
+        assertThrows(IOException::class.java) { productPhoto(Rect(0,550,450,820),bounds) }
+    }
+
+    @Test fun detailScrollingRequiresTheMainVerticalListProductAndBottomBar() {
+        fun scroll(name:String,rect:Rect)=button("").apply {
+            node.isClickable=false
+            node.className=name
+            node.isScrollable=true
+            node.addAction(Node.AccessibilityAction.ACTION_SCROLL_FORWARD)
+            node.setBoundsInScreen(rect)
+        }
+        val main=scroll("RecyclerView",Rect(100,250,1100,2100))
+        val gallery=scroll("ViewPager",Rect(100,250,1100,2100))
+        val strip=scroll("RecyclerView",Rect(100,1150,1100,1350))
+        val title=button("炭烤猪肉脯 100g").apply { node.setBoundsInScreen(Rect(200,1150,950,1300)) }
+        val bar=button("加入购物车").apply { node.setBoundsInScreen(Rect(550,1990,910,2150)) }
+        val detail=page(main,gallery,strip,title,bar)
+        val anchor=detail.detailAnchors("猪肉脯").first()
+        assertSame(main,detail.detailScrollTarget(anchor))
+        assertThrows(IOException::class.java) { page(gallery,strip,title,bar).detailScrollTarget(anchor) }
+        assertThrows(IOException::class.java) { detail.detailAnchors("牛肉干") }
+        assertThrows(IOException::class.java) { page(main,title).detailAnchors("猪肉脯") }
+        assertThrows(IOException::class.java) { page(main,title,bar,button("直播中")).detailAnchors("猪肉脯") }
+    }
+
+    @Test fun shortDetailDragAvoidsBothButtonsAndTheBottomBarOrStops() {
+        val main=button("").apply {
+            node.isClickable=false
+            node.isScrollable=true
+            node.setBoundsInScreen(Rect(100,250,1100,2160))
+        }
+        val title=child(main,"猪肉脯 500g",Rect(150,1550,1050,1650),clickable=false)
+        val bar=button("加入购物车").apply { node.setBoundsInScreen(Rect(100,1990,1100,2160)) }
+        fun path(vararg controls:Widget):DetailSwipe {
+            val detail=page(main,title,bar,*controls)
+            return detail.detailSwipe(main,detail.detailAnchors("猪肉脯").first())
+        }
+        val original=path()
+        assertEquals(600,original.startY-original.endY)
+        assertTrue(original.endY>700 && original.startY<1800)
+        val share=button("分享").apply {
+            node.setBoundsInScreen(Rect(original.x-20,original.startY-20,original.x+20,original.startY+20))
+        }
+        val coupon=button("领取优惠券").apply {
+            node.setBoundsInScreen(Rect(original.x-20,original.endY-20,original.x+20,original.endY+20))
+        }
+        assertNotEquals(original.x,path(share).x)
+        assertNotEquals(original.x,path(coupon).x)
+        val cover=button("立即购买").apply { node.setBoundsInScreen(Rect(100,800,1100,1900)) }
+        assertThrows(IOException::class.java) { path(cover) }
+    }
+
+    @Test fun taobaoMayEndOnStaticMediaButNeverCrossATransactionOrUseClickableMedia() {
+        val shop=ShopRules.packages.getValue("淘宝")
+        val window=ShopWindow(owner,shop,"",false) { true }
+        fun view(label:String,bounds:Rect,id:String="",click:Boolean=true)=button(label,id).apply {
+            node.packageName=shop
+            node.isClickable=click
+            node.setBoundsInScreen(bounds)
+        }
+        val scroll=view("",Rect(0,0,900,1665),click=false)
+        val title=view("猪肉脯 500g",Rect(38,1210,760,1308),click=false)
+        val controls=listOf(scroll,title,
+            view("款式",Rect(38,914,760,1024)),view("更多",Rect(760,900,866,1039)),
+            view("价格",Rect(38,1059,861,1126)),view("店铺",Rect(142,1136,810,1194)),
+            view("标签",Rect(38,1334,862,1391)),view("加入购物车",Rect(355,1665,620,1800)))
+        val hero=Rect(0,0,900,900)
+        val media=view("商品视频",hero,"product_video",false)
+        fun path(vararg extra:Widget):DetailSwipe {
+            val page=ForegroundPage(window.Page(controls+extra,1),Rect(0,0,900,1800),shop,null,false)
+            return page.detailSwipe(scroll,page.detailAnchors("猪肉脯").first())
+        }
+        val drag=path(media)
+        assertFalse(hero.contains(drag.x,drag.startY))
+        assertTrue(hero.contains(drag.x,drag.endY))
+        val purchase=Rect(0,980,900,1050)
+        val below=path(media,view("立即购买",purchase))
+        assertTrue(below.startY>below.endY && below.endY>purchase.bottom+900/24)
+        val delivery=view("配送",Rect(0,1439,900,1511))
+        val overlay=view("图集",hero)
+        val alternate=path(media,overlay,delivery)
+        assertEquals(1259,alternate.endY)
+        assertTrue(alternate.startY in 1548..1584)
+        assertFalse(hero.contains(alternate.x,alternate.endY))
+        val covered=view("更多服务",Rect(0,1520,900,1665))
+        assertThrows(IOException::class.java) { path(media,overlay,delivery,covered) }
+        assertThrows(IOException::class.java) { path(media,view("立即购买",Rect(0,980,900,1500))) }
+        assertThrows(IOException::class.java) { path(view("商品视频",hero,"product_video"),delivery,covered) }
+        assertThrows(IOException::class.java) { path(view("商品视频",hero,"share_video",false),delivery,covered) }
+    }
+
+    @Test fun jdOverlappingSearchBarsKeepOnlyTheActualChildTarget() {
+        val outer = button("搜索栏")
+        val inner = child(outer, "搜索栏", Rect(120, 210, 300, 300))
+        val collapsed = page(outer, inner)
+        val entry = collapsed.frame.elements.single()
+        assertEquals("搜索栏", entry.text)
+        assertSame(inner, collapsed.widget(entry.n))
+
+        inner.node.setBoundsInScreen(Rect(320, 210, 500, 300))
+        assertEquals(2, page(outer, inner).frame.elements.count { it.text == "搜索栏" })
+    }
+
+    @Test fun jdSeparateHintMustOverlapTheFocusedUnlabelledInput() {
+        val group = button("").apply { node.isClickable = false }
+        val editor = child(group, "", Rect(150, 310, 730, 410)).apply {
+            node.isEditable = true
+            node.isFocused = true
+        }
+        val hint = child(group, "搜索商品", Rect(180, 320, 440, 400), clickable = false)
+        // The submit control deliberately sits above the editor, outside its centre line.
+        val submit = button("搜索").apply { node.setBoundsInScreen(Rect(890, 215, 1040, 280)) }
+        fun snapshot() = page(group, editor, hint, submit)
+        assertSame(editor, snapshot().input())
+        editor.node.isFocused = false
+        assertFalse(snapshot().frame.elements.any { it.editable })
+        editor.node.isFocused = true
+        hint.node.setBoundsInScreen(Rect(750, 320, 970, 400))
+        assertFalse(snapshot().frame.elements.any { it.editable })
+
+        group.children.remove(hint)
+        val suggested = child(group, "休闲零食", Rect(180, 320, 440, 400), clickable = false)
+        assertFalse(page(group, editor, suggested, submit).frame.elements.any { it.editable })
+        val history = button("搜索历史").apply { node.setBoundsInScreen(Rect(150, 500, 480, 580)) }
+        assertSame(editor, page(group, editor, suggested, submit, history).input())
+    }
+
+    @Test fun pddSearchContainerRequiresOneTrailingCameraButtonAndAStaticLabel() {
+        val shop = ShopRules.packages.getValue("拼多多")
+        val bar = button("").apply {
+            node.packageName = shop
+            node.setBoundsInScreen(Rect(120, 215, 1060, 330))
+        }
+        child(bar, "休闲零食", Rect(170, 225, 600, 320), clickable = false)
+        val end = Rect(920, 225, 1040, 320)
+        val camera = child(bar, "拍照搜索", end)
+        fun snapshot() = page(bar, *bar.children.toTypedArray(), shop = shop)
+        val valid = snapshot()
+        val entry = valid.frame.elements.single { it.text == "搜索栏" }
+        assertSame(bar, valid.widget(entry.n))
+
+        camera.node.setBoundsInScreen(Rect(510, 225, 630, 320))
+        assertFalse(snapshot().frame.elements.any { it.text == "搜索栏" })
+        camera.node.setBoundsInScreen(end)
+        child(bar, "扫一扫", Rect(740, 225, 850, 320))
+        assertFalse(snapshot().frame.elements.any { it.text == "搜索栏" })
     }
 
     @Test fun idOnlySearchAndWrappedTextUseWindowCoordinatesAndNoImage() {

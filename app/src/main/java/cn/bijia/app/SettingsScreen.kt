@@ -27,8 +27,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import cn.bijia.app.ai.ModelCatalog
 import cn.bijia.app.ai.ModelProblem
 import cn.bijia.app.ai.ApiProblem
@@ -164,11 +162,10 @@ internal fun SettingsScreen(a:Agent,form:ConnectionDraft) {
     val idle=a.mode==Mode.Idle && !a.credentialsBusy
     val scroll=rememberScrollState()
     val close:()->Unit={ if(!a.credentialsBusy) { if(choosing) choosing=false else a.dismissPermissions() } }
-    Dialog(onDismissRequest=close,properties=DialogProperties(usePlatformDefaultWidth=false,
-        decorFitsSystemWindows=false)) {
+    BoundedDialog(close) {
         val focus=LocalFocusManager.current
         BackHandler(choosing) { choosing=false }
-        Box(Modifier.fillMaxSize().background(ground).safeDrawingPadding().imePadding(),contentAlignment=Alignment.TopCenter) {
+        Box(Modifier.fillMaxSize().background(ground),contentAlignment=Alignment.TopCenter) {
             Column(Modifier.widthIn(max=630.dp).fillMaxSize()) {
                 Row(Modifier.fillMaxWidth().height(64.dp).padding(start=if(choosing)6.dp else 20.dp,end=8.dp),
                     verticalAlignment=Alignment.CenterVertically) {

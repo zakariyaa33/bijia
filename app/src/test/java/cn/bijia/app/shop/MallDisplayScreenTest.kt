@@ -102,6 +102,96 @@ class MallDisplayScreenTest {
         return window
     }
 
+    private fun showResults(actions:MutableList<Int>,label:String="猪肉脯 100g ¥12.90",height:Int=500) {
+        val root=node("综合 筛选").apply { isScrollable=true }
+        val page=window(root)
+        val query=node("猪肉脯").apply { setBoundsInScreen(Rect(40,70,750,170)) }
+        val offer=node(label).apply {
+            isClickable=true
+            setBoundsInScreen(Rect(0,500,540,500+height))
+        }
+        for(item in listOf(query,offer)) {
+            shadowOf(item).setAccessibilityWindowInfo(page)
+            shadowOf(item).setOnPerformActionListener { action,_ -> actions.add(action) }
+            shadowOf(root).addChild(item)
+        }
+        service.setWindowsOnDisplay(host.id,listOf(page))
+    }
+
+    @Test fun onlyCurrentCapturedResultCanClickItsProductNode() {
+        for(height in listOf(500,120)) {
+            val actions=mutableListOf<Int>()
+            showResults(actions,height=height)
+            val screen=MallDisplayScreen(host)
+            runBlocking {
+                val frame=screen.launch(pkg)
+                screen.restoreGrid(frame,"猪肉脯")
+                val captured=screen.capture(frame)
+                val item=captured.elements.single { "¥" in it.text }
+                val card=if(height==500) item.card else -item.n
+                screen.openCard(captured,card)
+                assertEquals(listOf(Node.ACTION_CLICK),actions)
+                assertTrue(runCatching { screen.openCard(captured,card) }.exceptionOrNull() is IOException)
+                assertEquals(1,actions.size)
+                screen.release()
+            }
+            assertTrue(service.gesturesDispatched.isEmpty())
+        }
+    }
+
+    @Test fun aCapturedProductAllowsOneForwardDetailScrollAndNoButtonClicks() {
+        val actions=mutableListOf<Int>()
+        showResults(actions)
+        val screen=MallDisplayScreen(host)
+        runBlocking {
+            val frame=screen.launch(pkg)
+            screen.restoreGrid(frame,"猪肉脯")
+            screen.openCard(screen.capture(frame),frame.elements.single { "¥" in it.text }.card)
+            val root=node("").apply {
+                className="androidx.recyclerview.widget.RecyclerView"
+                isScrollable=true
+                addAction(Node.AccessibilityAction.ACTION_SCROLL_FORWARD)
+            }
+            val page=window(root,id=24)
+            shadowOf(root).setOnPerformActionListener { action,_ -> actions.add(action) }
+            val title=node("炭烤猪肉脯 100g ¥12.90").apply { setBoundsInScreen(Rect(30,1200,1030,1300)) }
+            val buy=node("立即购买").apply { isClickable=true; setBoundsInScreen(Rect(660,1980,1050,2150)) }
+            for(item in listOf(title,buy)) {
+                shadowOf(item).setAccessibilityWindowInfo(page)
+                shadowOf(item).setOnPerformActionListener { action,_ -> actions.add(action) }
+                shadowOf(root).addChild(item)
+            }
+            service.setWindowsOnDisplay(host.id,listOf(page))
+            screen.look()
+            screen.swipe()
+            assertTrue(runCatching { screen.swipe() }.exceptionOrNull() is IOException)
+            assertEquals(listOf(Node.ACTION_CLICK,Node.ACTION_SCROLL_FORWARD),actions)
+            assertTrue(service.gesturesDispatched.isEmpty())
+            screen.release()
+        }
+    }
+
+    @Test fun missingCaptureSubstitutedFramesChangedCardsAndTransactionsCannotOpenDetails() {
+        for(reason in listOf("未采集","复制","替换","加购物车","领取优惠券","参与拼单","分享","进入直播","看视频","去会场")) {
+            val actions=mutableListOf<Int>()
+            val action=if(reason in listOf("未采集","复制","替换")) "" else reason
+            showResults(actions,"猪肉脯 100g ¥12.90$action")
+            val screen=MallDisplayScreen(host)
+            runBlocking {
+                val frame=screen.launch(pkg)
+                screen.restoreGrid(frame,"猪肉脯")
+                val captured=if(reason=="未采集") frame else screen.capture(frame)
+                if(reason=="替换") showResults(actions,"猪肉脯 150g ¥19.90")
+                val supplied=if(reason=="复制") captured.copy() else captured
+                val card=captured.elements.single { "¥" in it.text }.card
+                assertTrue(reason,runCatching { screen.openCard(supplied,card) }.exceptionOrNull() is IOException)
+                screen.release()
+            }
+            assertTrue(reason,actions.isEmpty())
+            assertTrue(service.gesturesDispatched.isEmpty())
+        }
+    }
+
     @Test fun ignoresMainDisplayEvenWhenSameMallIsFocusedAndUsesOnlyTheOwnedWindow() {
         val main = window(node("主屏商品 ¥2999"), id = 12, display = Display.DEFAULT_DISPLAY)
         shadowOf(main).setFocused(true)

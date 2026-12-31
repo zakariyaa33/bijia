@@ -13,6 +13,12 @@ import org.junit.Test
 class DeviceRunTest {
     private val plan=Plan("手机 A","国行，各容量分别比较")
     private val nodes="""{"title":1,"shop":2,"selected":3,"price":4,"options":[5,6,7,8],"match":true}"""
+    private fun mockInfer(read:(ByteArray)->String={ nodes }):suspend (String,ByteArray)->String = { prompt,image ->
+        if(prompt.startsWith("选择搜索入口")) {
+            assertTrue(image.isEmpty())
+            """{"n":1}"""
+        } else read(image)
+    }
     private fun frame(vararg labels:String, input:Boolean=false, pkg:String="com.jingdong.app.mall") =
         VScreenFrame(pkg,1080,2000,labels.mapIndexed { i,s ->
             VScreenElement(i+1,s,240,100+i*130,true,input && i==0,input && i==0)
@@ -59,7 +65,7 @@ class DeviceRunTest {
         val records=mutableListOf<Offer>()
         val logs=mutableListOf<String>()
         var decisions=0
-        val run=DeviceRun({ Shop().also { sessions.add(it) } },{ _,_ -> nodes },{ _,listings ->
+        val run=DeviceRun({ Shop().also { sessions.add(it) } },mockInfer(),{ _,listings ->
             decisions++
             if(decisions==1) {
                 assertEquals(platforms.keys.toList(),listings.map { it.platform })
@@ -84,7 +90,7 @@ class DeviceRunTest {
         val sessions=mutableListOf<Shop>()
         val records=mutableListOf<Offer>()
         val progress=mutableListOf<String>()
-        val run=DeviceRun({ Shop().also { sessions+=it } },{ _,_ -> nodes },
+        val run=DeviceRun({ Shop().also { sessions+=it } },mockInfer(),
             { _,_ -> error("unexpected local planning") },{},{},{ o,_ ->
                 records+=o
                 o.copy(evidence="private-frame-id")
@@ -125,12 +131,82 @@ class DeviceRunTest {
         assertEquals("已按实际记录分组",summary)
     }
 
+    @Test fun guidedListCanStopOrOpenOneDetailThenInspectItsRealOption()=runBlocking {
+        for(openDetails in listOf(false,true)) {
+            val sessions=mutableListOf<Shop>()
+            val stages=if(openDetails) listOf("搜索","详情","补查","比较") else listOf("搜索","比较")
+            val records=mutableListOf<Offer>()
+            val logs=mutableListOf<String>()
+            val run=DeviceRun({
+                object:Shop() {
+                    override suspend fun enter():VScreenFrame {
+                        val page=super.enter()
+                        now=page.copy(elements=page.elements.map {
+                            if(it.n>=3) it.copy(card=1,source="accessibility") else it
+                        })
+                        return now
+                    }
+                    override suspend fun swipe(up:Boolean)=now
+                }.also { sessions+=it }
+            },mockInfer { image ->
+                if(image.isEmpty()) """{"1":{"price":"3299","spec":"国行"}}""" else nodes
+            },{ _,_ -> error("no fallback") },{},{ logs+=it },{ o,jpeg ->
+                assertArrayEquals(byteArrayOf(1,2,3),jpeg)
+                o.copy(evidence="frame-${records.size}").also { records+=it }
+            },{})
+            var round=0
+            val result=run.guided(plan,listOf("京东"),"快速",{ _,turn ->
+                val choices=turn.payload(JSONObject()).getJSONArray("可选操作").objects()
+                val requested=stages[round++]
+                val action=choices.singleOrNull { it.getString("操作")==requested }
+                    ?: error("options=$choices, logs=$logs")
+                when(action.getString("操作")) {
+                    "详情" -> assertEquals("京东-1",action.getString("商品编号"))
+                    "补查" -> {
+                        assertEquals("京东-1-detail",action.getString("商品编号"))
+                        assertEquals("512GB",action.getString("规格"))
+                    }
+                }
+                action.getString("ref")
+            },{ _,listings -> listings.flatMap { it.offers } })
+            assertEquals(stages.size,round)
+            assertEquals(stages.size-1,sessions.size)
+            assertEquals(records,result)
+            assertEquals(LISTING_SOURCE,result.first().source)
+            assertTrue(sessions.all { it.calls.last()=="release" })
+            if(openDetails) {
+                assertEquals(listOf("国行","256GB","512GB"),result.map { it.spec })
+                assertEquals(listOf("frame-0","frame-1","frame-2"),result.map { it.evidence })
+            } else assertEquals(1,result.size)
+        }
+    }
+
+    @Test fun evenTheLastCompareRequiresAnExplicitCloudDecision()=runBlocking {
+        val session=object:Shop() {
+            override suspend fun launch(pkg:String):VScreenFrame=throw IOException("测试未采集到报价")
+        }
+        val run=DeviceRun({ session },{ _,_ -> error("no screen") },{ _,_ -> error("no fallback") },
+            {},{},{ offer,_ -> offer },{})
+        val decisions=mutableListOf<String>()
+        val answer=run.guided(plan,listOf("京东"),"快速",{ _,turn ->
+            val only=turn.payload(JSONObject()).getJSONArray("可选操作").objects().single()
+            decisions+=only.getString("操作")
+            only.getString("ref")
+        },{ _,items ->
+            assertTrue(items.isEmpty())
+            assertEquals(listOf("搜索","比较"),decisions)
+            "没有有效报价"
+        })
+        assertEquals("没有有效报价",answer)
+        assertEquals(listOf("release"),session.calls)
+    }
+
     @Test fun realResponsesClientDrivesTheWholeLoopWithoutUploadingShopScreens()=runBlocking {
         val sent=java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
         LoopbackResponses { request ->
             sent+=request
             when(sent.size) {
-                1 -> """{"query":"手机 A","spec":"国行","intent":"compare","depth":"快速","question":""}"""
+                1 -> """{"query":"手机 A","spec":"国行","intent":"compare","depth":"快速","question":"","openDetails":true}"""
                 2 -> """{"action":"t0a1"}"""
                 3 -> """{"action":"t1a0"}"""
                 4 -> """{"action":"t2a0"}"""
@@ -138,10 +214,16 @@ class DeviceRunTest {
                 else -> """{"groups":[{"refs":["q1","q0","q2"]}]}"""
             }
         }.use { server ->
-            val ai=OpenAi(server.token,defaultModel,server.endpoint)
+            val receipts=mutableListOf<String>()
+            val caller=Thread.currentThread()
+            val ai=OpenAi(server.token,defaultModel,server.endpoint) {
+                assertSame(caller,Thread.currentThread())
+                receipts+=it
+            }
             val task=ai.plan("用户 手机 A 国行",null,true)
+            assertTrue(task.openDetails)
             val actions=mutableListOf<String>()
-            val run=DeviceRun({ Shop() },{ _,image ->
+            val run=DeviceRun({ Shop() },mockInfer { image ->
                 assertArrayEquals(byteArrayOf(1,2,3),image)
                 nodes
             },ai::recheck,{},{},{ offer,_ ->
@@ -152,6 +234,10 @@ class DeviceRunTest {
             assertEquals(listOf("京东","淘宝","拼多多"),actions)
             assertTrue(result.contains("页面同价") && result.contains("¥3299"))
             assertEquals(6,sent.size)
+            assertEquals(6,receipts.size)
+            assertTrue(receipts.first().contains("需求规划"))
+            assertEquals(4,receipts.count { it.contains("有效指令") })
+            assertTrue(receipts.last().contains("终审"))
             sent.forEach { body ->
                 assertFalse(body.has("tools"))
                 assertFalse(body.getBoolean("store"))
@@ -170,7 +256,7 @@ class DeviceRunTest {
         for(bad in listOf("stale","tap #7","购买",null)) {
             val sessions=mutableListOf<Shop>()
             val records=mutableListOf<Offer>()
-            val run=DeviceRun({ Shop().also { sessions+=it } },{ _,_ -> nodes },
+            val run=DeviceRun({ Shop().also { sessions+=it } },mockInfer(),
                 { _,_ -> error("no fallback") },{},{},{ o,_ -> records+=o;o },{})
             var last:String?=null
             val failure=runCatching {
@@ -195,7 +281,7 @@ class DeviceRunTest {
     @Test fun cancelledCloudDecisionCannotLaunchAShop()=runBlocking {
         var sessions=0
         val started=CompletableDeferred<Unit>()
-        val run=DeviceRun({ sessions++;Shop() },{ _,_ -> nodes },
+        val run=DeviceRun({ sessions++;Shop() },mockInfer(),
             { _,_ -> error("no local planning") },{},{},{ o,_ -> o },{})
         val task=launch {
             run.guided(plan,listOf("淘宝"),"快速",{ _,_ -> started.complete(Unit); awaitCancellation() },
@@ -233,7 +319,7 @@ class DeviceRunTest {
         },{},{ messages+=it },{})
         visit.collect("快速") { _,_ -> }
         assertEquals(listOf("打开商城并读取首页","等待首页搜索入口","定位首页搜索入口",
-            "获取首页搜索入口截图","本机识别首页搜索入口","复核首页搜索入口","点击首页搜索入口",
+            "获取首页搜索入口截图","本机识别首页搜索入口","MiniCPM 已选择搜索入口 #1","复核首页搜索入口","点击首页搜索入口",
             "等待商品搜索框","输入搜索词","等待搜索词写入并核对","提交搜索词","等待商品列表加载",
             "筛选商品列表第 1 页","复核商品标题","点击商品标题","等待商品详情和价格加载",
             "获取商品详情及报价截图","本机识别商品详情及报价"),messages)
@@ -258,7 +344,7 @@ class DeviceRunTest {
                 override suspend fun capture(frame:VScreenFrame):VScreenFrame=stall()
             }
             val log=mutableListOf<String>()
-            val visit=ShopVisit("京东",plan,shop,{ _,_ -> error("unexpected inference") },{},
+            val visit=ShopVisit("京东",plan,shop,mockInfer { error("unexpected inference") },{},
                 { log+=it },{ stall() },VisitTimeouts(100,100,100,100,100))
             val failure=withTimeout(2_000) {
                 runCatching { visit.collect("快速") { _,_ -> error("unexpected offer") } }.exceptionOrNull()
@@ -313,7 +399,7 @@ class DeviceRunTest {
 
     @Test fun homeFeedWithMatchingRecommendationsDoesNotSkipTheSearch()=runBlocking {
         val shop=Shop().apply { now=frame("搜索","百亿补贴","手机 A 国行","¥3299","已售 100 件") }
-        val visit=ShopVisit("京东",plan,shop,{ _,_ -> nodes },{},{},{})
+        val visit=ShopVisit("京东",plan,shop,mockInfer(),{},{},{})
         visit.collect("快速") { _,_ -> }
         assertTrue("type 手机 A" in shop.calls && "enter" in shop.calls)
     }
@@ -382,7 +468,7 @@ class DeviceRunTest {
         }
         val item=Product("手机 A 国行",Listing("京东-1","京东","手机 A 国行","品牌旗舰店",
             listOf("256GB","512GB"),emptyList()),0)
-        val visit=ShopVisit("京东",plan,shop,{ _,_ -> nodes },{},{},{})
+        val visit=ShopVisit("京东",plan,shop,mockInfer(),{},{},{})
         assertEquals(3799.0,visit.recheck(item,"512GB").offer!!.price,0.0)
         assertEquals(2,shop.afterTap)
     }
@@ -397,7 +483,7 @@ class DeviceRunTest {
                 return now
             }
         }
-        val visit=ShopVisit("京东",plan,shop,{ _,image ->
+        val visit=ShopVisit("京东",plan,shop,mockInfer { image ->
             if(image===original.jpeg) JSONObject(nodes).put("options",org.json.JSONArray()).toString()
             else """{"options":[5,6],"match":false}"""
         },{},{},{})

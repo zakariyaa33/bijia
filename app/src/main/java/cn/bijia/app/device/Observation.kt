@@ -11,6 +11,7 @@ import java.math.BigDecimal
 import java.text.Normalizer
 
 internal const val DEVICE_SOURCE = "副屏采集"
+internal const val LISTING_SOURCE = "副屏列表采集"
 internal const val LOCAL_SOURCE = "本机采集"
 
 internal fun norm(s:String) = ShopRules.norm(Normalizer.normalize(s, Normalizer.Form.NFKC))
@@ -84,10 +85,7 @@ internal fun observe(
     }.orEmpty()
     val chosen=field("selected")
     val selected=selectedSpec(chosen)
-    val fromTitle=(answer.opt("spec") as? String)?.trim()?.takeIf {
-        it.length in 2..80 && title.contains(it) && safeLabel(it)
-    }.orEmpty()
-    val spec=selected.ifBlank { if(requested==null) fromTitle else "" }
+    val spec=selected
     val amountLabel=field("price")
     val price=detailPrice(amountLabel)
     val optionConfirmed=requested==null || containsOption(selected,requested)

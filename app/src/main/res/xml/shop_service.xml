@@ -8,4 +8,5 @@
     android:notificationTimeout="200"
     android:canRetrieveWindowContent="true"
     android:canTakeScreenshot="true"
+    android:canPerformGestures="true"
     android:isAccessibilityTool="false" />

@@ -27,8 +27,10 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import cn.bijia.app.ai.ReviewedOffers
 import cn.bijia.app.ai.normalizedSpec
 import cn.bijia.app.device.DEVICE_SOURCE
+import cn.bijia.app.device.LISTING_SOURCE
 import cn.bijia.app.device.LOCAL_SOURCE
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -97,25 +99,50 @@ fun PricePanel(content:@Composable ColumnScope.()->Unit) {
         .border(1.dp,line,round(22)).padding(16.dp),verticalArrangement=Arrangement.spacedBy(10.dp),content=content)
 }
 
-internal class ReportGroups(all:List<Offer>, selected:String) {
-    val fromDevice = all.any { it.source==DEVICE_SOURCE || it.source==LOCAL_SOURCE }
-    val groups = if(fromDevice) all.groupBy { normalizedSpec(it.spec).ifBlank { "未注明规格" } }
-        else mapOf("" to all)
+internal class ReportGroups(all:List<Offer>, selected:String, review:ReviewedOffers?=null) {
+    val automatic = all.any { it.source==DEVICE_SOURCE || it.source==LISTING_SOURCE }
+    // Equal spec labels may belong to different products in the final review.
+    private val reviewedGroups = review?.takeIf { automatic }?.groups
+        ?.map { rows -> rows.filter { it in all } }?.filter { it.isNotEmpty() }
+    val approved = reviewedGroups?.flatten()
+    val lowest = review?.lowest?.takeIf { it in approved.orEmpty() }
+    val lowestPer100g = review?.lowestPer100g?.takeIf { it in approved.orEmpty() && it.unitPrice!=null }
+    val groups:Map<String,List<Offer>> = when {
+        reviewedGroups!=null -> buildMap {
+            reviewedGroups.forEachIndexed { index,rows -> put("第${index+1}组",rows) }
+            val other=all.filterNot { it in approved.orEmpty() }
+            if(other.isNotEmpty()) put("其他记录",other)
+        }
+        automatic || all.any { it.source==LOCAL_SOURCE } ->
+            all.groupBy { normalizedSpec(it.spec).ifBlank { "未注明规格" } }
+        else -> mapOf("" to all)
+    }
     val key = selected.takeIf { it in groups } ?: groups.keys.first()
     val offers = groups.getValue(key)
+
+    fun manualPicks(rows:List<Offer>,verified:Boolean=false) =
+        if(automatic) null else recommend(rows,verified)
 }
 
 @Composable
 private fun SpecPicker(a:Agent, specs:ReportGroups) {
     if(specs.groups.size < 2) return
     var expanded by remember { mutableStateOf(false) }
-    fun label(rows:List<Offer>) = rows.first().spec.ifBlank { "未注明规格" } + " · " + rows.size + " 条"
+    fun label(key:String,rows:List<Offer>):String {
+        val spec=rows.first().spec.ifBlank { "未注明规格" }
+        val name=if(specs.approved==null) spec else if(key=="其他记录") key else "$key · $spec"
+        return "$name · ${rows.size} 条"
+    }
     Box {
         Row(Modifier.fillMaxWidth().clip(round(12)).background(mist).clickable { expanded=true }
             .padding(12.dp),verticalAlignment=Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Subtle("同规格比较 · 共 ${specs.groups.size} 种规格")
-                Text(label(specs.offers),color=ink,fontWeight=FontWeight.SemiBold,fontSize=14.sp)
+                Subtle(when {
+                    specs.approved!=null -> "按 GPT 终审分组浏览"
+                    specs.automatic -> "按规格浏览 · 共 ${specs.groups.size} 种规格"
+                    else -> "同规格比较 · 共 ${specs.groups.size} 种规格"
+                })
+                Text(label(specs.key,specs.offers),color=ink,fontWeight=FontWeight.SemiBold,fontSize=14.sp)
             }
             Text("切换",color=accent,fontSize=14.sp)
             Icon(Icons.Rounded.ExpandMore,null,tint=accent,modifier=Modifier.size(18.dp))
@@ -123,10 +150,29 @@ private fun SpecPicker(a:Agent, specs:ReportGroups) {
         DropdownMenu(expanded=expanded,onDismissRequest={ expanded=false }) {
             specs.groups.forEach { (key,rows) ->
                 DropdownMenuItem(
-                    text={ Text(label(rows),color=if(key==specs.key) accent else ink) },
+                    text={ Text(label(key,rows),color=if(key==specs.key) accent else ink) },
                     onClick={ a.reportSpec=key; expanded=false },
                     trailingIcon={ if(key==specs.key) Icon(Icons.Rounded.Check,"当前规格",tint=accent) }
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MarketPrices(a:Agent,platform:String,rows:List<Offer>) {
+    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,
+        horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+        Market(platform)
+        Subtle("${rows.size} 条")
+        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+            horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+            rows.forEach { offer ->
+                Box(Modifier.clip(round(10)).background(mist)
+                    .clickable { a.selected=offer; a.panel=Panel.Detail }
+                    .padding(horizontal=10.dp,vertical=11.dp)) {
+                    Amount(money(offer.price),17,ink)
+                }
             }
         }
     }
@@ -143,11 +189,16 @@ fun Summary(a:Agent) {
         }
         HorizontalDivider(color=line)
         val p=a.plan
-        val specs=remember(a.offers,a.reportSpec) { ReportGroups(a.offers,a.reportSpec) }
-        SpecPicker(a,specs)
-        val unit=recommend(specs.offers).unit
+        val specs=remember(a.offers,a.reportSpec,a.reviewed) { ReportGroups(a.offers,a.reportSpec,a.reviewed) }
+        if(specs.approved==null) SpecPicker(a,specs)
+        else Subtle("GPT 本轮核准 ${specs.approved.size} 条 · 点标价查看详情")
+        val unit=specs.manualPicks(specs.offers)?.unit.orEmpty()
         platforms.keys.forEach { platform ->
-            val found=specs.offers.filter { it.platform==platform }
+            val found=(specs.approved ?: specs.offers).filter { it.platform==platform }
+            if(specs.automatic && found.isNotEmpty()) {
+                MarketPrices(a,platform,found)
+                return@forEach
+            }
             val verified=found.filter { it.verified }
             val low=verified.ifEmpty { found }.minByOrNull { if(unit.isEmpty()) it.price else requireNotNull(it.unitPrice) }
             val action=if(low==null) Modifier else Modifier.clickable { a.selected=low; a.panel=Panel.Detail }
@@ -205,7 +256,7 @@ private fun comparablePrice(o:Offer,unit:String)=
     if(unit.isBlank()) money(o.price) else unitMoney(requireNotNull(o.unitPrice))+"/"+unit
 
 @Composable
-private fun Lowest(a:Agent,o:Offer,unit:String) {
+private fun Lowest(a:Agent,o:Offer,unit:String,heading:String?=null) {
     val price=comparablePrice(o,unit)
     Box(Modifier.fillMaxWidth().clip(round(24)).background(
         Brush.linearGradient(listOf(Color(0xFF2537D9),Color(0xFF5561FC),Color(0xFF7560F7))))
@@ -216,7 +267,7 @@ private fun Lowest(a:Agent,o:Offer,unit:String) {
         }
         Column(Modifier.fillMaxWidth().padding(19.dp,16.dp)) {
             Row(verticalAlignment=Alignment.CenterVertically) {
-                Text("样本最低价",color=Color.White,fontSize=14.sp,fontWeight=FontWeight.Medium)
+                Text(heading ?: "样本最低价",color=Color.White,fontSize=14.sp,fontWeight=FontWeight.Medium)
                 Spacer(Modifier.width(8.dp))
                 Text(if(o.verified)"结算已核对" else "参考价",color=Color.White,fontSize=11.sp,
                     modifier=Modifier.clip(round(7)).background(Color.White.copy(.18f)).padding(7.dp,3.dp))
@@ -226,6 +277,8 @@ private fun Lowest(a:Agent,o:Offer,unit:String) {
             Spacer(Modifier.height(5.dp))
             Amount(price,if(price.length<=10) 38 else 26,Color.White)
             Spacer(Modifier.height(9.dp))
+            if(heading!=null) Text(listOf(o.title,o.spec).filter(String::isNotBlank).joinToString(" · "),
+                color=Color.White,fontSize=14.sp,maxLines=2,overflow=TextOverflow.Ellipsis)
             Text(o.platform+"  ·  "+o.shop+if(unit.isBlank())"" else "  ·  总价 "+money(o.price),
                 color=Color.White,fontSize=13.sp,maxLines=2,overflow=TextOverflow.Ellipsis)
         }
@@ -244,31 +297,36 @@ private fun ReportFilter(label:String,active:Boolean,change:()->Unit) {
 
 @Composable
 fun Report(a:Agent) {
-    val specs=remember(a.offers,a.reportSpec) { ReportGroups(a.offers,a.reportSpec) }
+    val specs=remember(a.offers,a.reportSpec,a.reviewed) { ReportGroups(a.offers,a.reportSpec,a.reviewed) }
     var filter by remember(specs.key) { mutableStateOf("全部") }
-    var verified by remember(specs.key) { mutableStateOf(specs.offers.any { it.verified }) }
+    var verified by remember(specs.key,specs.automatic) { mutableStateOf(!specs.automatic && specs.offers.any { it.verified }) }
     var trust by remember(specs.key) { mutableStateOf(false) }
     var lowFirst by remember { mutableStateOf(true) }
     var scoring by remember { mutableStateOf(false) }
     val list=specs.offers.filter { (filter=="全部" || it.platform==filter) && (!verified || it.verified) && (!trust || it.trusted) }
-    val picks=recommend(list,verified)
-    val ordered=list.sortedBy { if(picks.unit.isNotEmpty()) it.unitPrice else it.price }.let { if(lowFirst) it else it.reversed() }
+    val picks=specs.manualPicks(list,verified)
+    val ordered=if(picks==null) list else list.sortedBy { if(picks.unit.isNotEmpty()) it.unitPrice else it.price }
+        .let { if(lowFirst) it else it.reversed() }
     LazyColumn(contentPadding=PaddingValues(horizontal=16.dp,vertical=8.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
         item {
             Text(a.plan?.query.orEmpty(),fontSize=23.sp,color=ink,fontWeight=FontWeight.Bold)
             val spec=listOfNotNull(a.plan?.spec,a.plan?.constraints).filter(String::isNotBlank)
             if(spec.isNotEmpty()) Subtle(spec.joinToString(" · "),Modifier.padding(top=3.dp))
         }
+        specs.lowest?.let { o -> item { Lowest(a,o,"","GPT · 本轮最低标价") } }
+        specs.lowestPer100g?.let { o -> item { Lowest(a,o,"100克","GPT · 本轮每100克最低") } }
         if(specs.groups.size>1) item { SpecPicker(a,specs) }
-        picks.cheapest?.let { o -> item { Lowest(a,o,picks.unit) } }
+        picks?.cheapest?.let { o -> item { Lowest(a,o,picks.unit) } }
         item {
             Segment(listOf("全部")+platforms.keys,filter) { filter=it }
-            Spacer(Modifier.height(7.dp))
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(7.dp)) {
-                ReportFilter("仅核实结算",verified) { verified=!verified }
-                ReportFilter("仅可信渠道",trust) { trust=!trust }
-                TextButton({ lowFirst=!lowFirst }) { Text(if(lowFirst)"价格 ↑" else "价格 ↓") }
+            if(picks!=null) {
+                Spacer(Modifier.height(7.dp))
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(7.dp)) {
+                    ReportFilter("仅核实结算",verified) { verified=!verified }
+                    ReportFilter("仅可信渠道",trust) { trust=!trust }
+                    TextButton({ lowFirst=!lowFirst }) { Text(if(lowFirst)"价格 ↑" else "价格 ↓") }
+                }
             }
         }
         if(ordered.isEmpty()) item {
@@ -276,7 +334,7 @@ fun Report(a:Agent) {
                 Text("没有符合条件的报价",color=ink)
                 TextButton(onClick={ filter="全部"; trust=false; verified=false }) { Text("重置筛选") }
             }
-        } else item {
+        } else if(picks!=null) item {
             PricePanel {
                 Row(verticalAlignment=Alignment.CenterVertically) {
                     Label(if(picks.unit.isBlank()) "按总价比较" else "按单位价比较（${picks.unit}）")

@@ -1,5 +1,8 @@
 package cn.bijia.app
 
+import cn.bijia.app.ai.ReviewedOffers
+import cn.bijia.app.device.DEVICE_SOURCE
+import cn.bijia.app.device.LISTING_SOURCE
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -26,7 +29,7 @@ class ReportTest {
         assertEquals(low,recommend(listOf(low,official.copy(price=Double.NaN))).cheapest)
         assertEquals("¥0.004",unitMoney(.004))
     }
-    @Test fun deviceResultsCompareOnlyOneSpecAtATime() {
+    @Test fun unreviewedDeviceResultsAllowBrowsingWithoutLocalWinners() {
         val first=low.copy(spec="１.５Ｌ",source="副屏采集")
         val same=official.copy(spec=" 1.5l ",source="副屏采集")
         val other=low.copy(spec="15L",price=8.0,unitPrice=.53,source="副屏采集")
@@ -34,15 +37,47 @@ class ReportTest {
         val initial=ReportGroups(offers,"")
         assertEquals(2,initial.groups.size)
         assertEquals(listOf(first,same),initial.offers)
-        assertEquals(same,recommend(initial.offers).cheapest)
+        assertNull(initial.manualPicks(initial.offers))
+        assertNull(initial.lowest)
+        assertNull(initial.lowestPer100g)
         assertEquals(listOf(other),ReportGroups(offers,"15l").offers)
         assertEquals(initial.offers,ReportGroups(offers,"old").offers)
+    }
+    @Test fun reviewedGroupsKeepDistinctProductsAndBothGlobalReferencesWhenSwitchingGroups() {
+        val first=Offer("京东","甲牌肉脯 100g","甲店",8.0,"100g",source=LISTING_SOURCE,unit="100克",unitPrice=8.0)
+        val other=first.copy(platform="淘宝",title="乙牌肉脯 100g",price=9.0,unitPrice=9.0)
+        val large=Offer("拼多多","甲牌肉脯","丙店",12.0,"200g",source=DEVICE_SOURCE,unit="100克",unitPrice=6.0)
+        val review=ReviewedOffers("",listOf(listOf(other),listOf(first),listOf(large)),first,large)
+        val manual=low.copy(price=1.0)
+        val rows=listOf(manual,first,large,other)
+        val initial=ReportGroups(rows,"",review)
+        assertEquals(review.offers,initial.approved)
+        assertEquals(review.groups+listOf(listOf(manual)),initial.groups.values.toList())
+        assertEquals(listOf(other),initial.offers)
+        val next=ReportGroups(rows,initial.groups.keys.elementAt(1),review)
+        assertEquals(listOf(first),next.offers)
+        assertEquals(first,next.lowest)
+        assertEquals(large,next.lowestPer100g)
+        assertNull(next.manualPicks(next.offers))
+    }
+    @Test fun missingOrRemovedReviewReferencesAreNeverReplacedByLocalPicks() {
+        val current=low.copy(source=LISTING_SOURCE)
+        val removed=official.copy(source=DEVICE_SOURCE)
+        val review=ReviewedOffers("",listOf(listOf(current,removed)))
+        for(result in listOf(review,review.copy(lowest=removed,lowestPer100g=removed))) {
+            val report=ReportGroups(listOf(current),"",result)
+            assertEquals(listOf(current),report.approved)
+            assertNull(report.lowest)
+            assertNull(report.lowestPer100g)
+            assertNull(report.manualPicks(report.offers))
+        }
     }
     @Test fun ordinaryReportsRemainUngroupedEvenWithDifferentSpecs() {
         val offers=listOf(low.copy(spec="250ml×4"),official.copy(spec="250ml×6"))
         val groups=ReportGroups(offers,"250ml×4")
         assertEquals(1,groups.groups.size)
         assertEquals(offers,groups.offers)
+        assertEquals(recommend(offers),groups.manualPicks(groups.offers))
         assertTrue(ReportGroups(emptyList(),"old").offers.isEmpty())
     }
     @Test fun deduplicationDoesNotLoseIndependentPrices() {

@@ -31,7 +31,7 @@ data class Line(val text:String, val mine:Boolean = false, val image:String="")
 data class Step(val label:String, val image:String="", val time:Long=System.currentTimeMillis())
 data class Access(val token:String="", val model:String=defaultModel, val endpoint:String=defaultEndpoint,
                   val device:DeviceConfig?=null) {
-    fun client() = OpenAi(token, model, endpoint)
+    fun client(onReceipt:(String)->Unit={}) = OpenAi(token, model, endpoint, onReceipt)
     override fun toString() = "Access(redacted)"
 }
 enum class Mode { Idle, Planning, Device, Download, Answer, Review }
@@ -92,6 +92,7 @@ class Agent internal constructor(app:Application, internal val modelStore:ModelS
     var panel by mutableStateOf(Panel.None)
     var plan by mutableStateOf<Plan?>(null)
     var offers by mutableStateOf(listOf<Offer>())
+    internal var reviewed by mutableStateOf<cn.bijia.app.ai.ReviewedOffers?>(null)
     internal var reportSpec by mutableStateOf("")
     var mode by mutableStateOf(Mode.Idle)
     var paused by mutableStateOf(false)
@@ -377,7 +378,7 @@ class Agent internal constructor(app:Application, internal val modelStore:ModelS
     private fun log(label:String, shot:String="") {
         current=label
         if (steps.lastOrNull()?.label!=label || shot.isNotEmpty()) steps.add(Step(label,shot))
-        if(steps.size>120) steps.removeAt(0)
+        if(steps.size>240) steps.removeAt(0)
     }
     private fun history() = lines.takeLast(20).joinToString("\n") {
         (if(it.mine) "用户 " else "助手 ") + it.text
@@ -420,7 +421,7 @@ class Agent internal constructor(app:Application, internal val modelStore:ModelS
         abort()
         photo?.cancel()
         plan=null; pending=null; lines.clear(); offers=emptyList(); steps.clear(); shots.clear()
-        reportSpec=""
+        reportSpec=""; reviewed=null
         image=null; inputImage=null; selected=null; draft=""; panel=Panel.None
         reportAfter=-1; lastFailed=false; lastInput=null; current=""; exhausted=false
         seeingReport=false; afterPermission=null; notice=""
@@ -591,7 +592,8 @@ class Agent internal constructor(app:Application, internal val modelStore:ModelS
         val previousPlan=pending ?: plan
         val previousResult=offers
         runTask(Mode.Planning,side=true) {
-            val ai=access.client()
+            steps.clear()
+            val ai=access.client { log(it) }
             log(if(inputImage!=null)"正在识别商品和规格" else "正在理解你的要求")
             val context = if(previousPlan!=null) "已有需求 "+previousPlan+"，已有报价 "+previousResult.size+" 条。\n" else ""
             val h=context+history()
@@ -610,7 +612,7 @@ class Agent internal constructor(app:Application, internal val modelStore:ModelS
             }
             plan=next
             pending=null
-            offers=emptyList(); reportSpec=""; reportAfter=-1; exhausted=false; steps.clear()
+            offers=emptyList(); reportSpec=""; reviewed=null; reportAfter=-1; exhausted=false
             activeDepth=if(depth=="智能") next.depth else depth
             lines.add(Line(listOf(next.query,next.spec,next.constraints).filter(String::isNotBlank).distinct().joinToString(" · ")))
             inputImage?.let { b ->
@@ -671,7 +673,8 @@ class Agent internal constructor(app:Application, internal val modelStore:ModelS
         seeingReport=false
         runTask(Mode.Device,side=true) {
             activeDepth=if(depth=="智能") p.depth else depth
-            runGuided(access.client(),p,targets)
+            steps.clear()
+            runGuided(access.client { log(it) },p,targets)
         }
     }
 
@@ -695,26 +698,26 @@ class Agent internal constructor(app:Application, internal val modelStore:ModelS
             DisplayStatus.Ready -> DisplaySession(getApplication())
             else -> throw ScreenInterrupted("副屏连接已失效，请重新连接。")
         }
-        val refreshed=mutableSetOf<String>()
+        reviewed=null
+        offers=offers.filterNot { it.platform in targets && it.source in setOf(DEVICE_SOURCE,LISTING_SOURCE) }
+        val images=mutableMapOf<ByteArray,String>()
         val visited=mutableSetOf<String>()
         try {
             val runner=DeviceRun({ MallDisplayScreen(host) },model::infer,ai::recheck,::checkpoint,
                 { log(it) },{ offer,jpeg ->
-                    val saved=offer.copy(source=DEVICE_SOURCE,evidence=if(jpeg.isEmpty()) "" else keep(jpeg))
-                    if(refreshed.add(offer.platform)) {
-                        offers=offers.filterNot { it.source==DEVICE_SOURCE && it.platform==offer.platform }
-                    }
-                    offers=mergeOffers(offers,listOf(saved))
-                    saved
+                    offer.copy(evidence=if(jpeg.isEmpty()) "" else images.getOrPut(jpeg) { keep(jpeg) })
                 })
-            val summary=runner.guided(p,targets,activeDepth,ai::direct,ai::finalReview) { platform ->
+            log("列表价用作线索，等待 GPT 指派详情和规格核价")
+            val reviewed=runner.guided(p,targets,activeDepth,ai::direct,ai::review) { platform ->
                 completed=visited.size
                 activePlatform=platform
                 if(platform.isEmpty()) mode=Mode.Answer else visited.add(platform)
             }
             checkpoint()
             exhausted=true
-            lines.add(Line(summary))
+            this.reviewed=reviewed
+            offers=mergeOffers(offers,reviewed.offers)
+            lines.add(Line(reviewed.summary))
             reportAfter=lines.lastIndex
         } finally {
             try {
@@ -726,7 +729,7 @@ class Agent internal constructor(app:Application, internal val modelStore:ModelS
                 }
             } finally { model.close() }
         }
-        log("本轮结束 · ${offers.size} 条报价")
+        log("本轮结束 · ${reviewed?.offers?.size ?: 0} 条报价")
     }
     fun record(o:Offer) {
         if(plan==null) plan=Plan(o.title,o.spec)

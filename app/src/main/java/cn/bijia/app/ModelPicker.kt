@@ -20,8 +20,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import cn.bijia.app.offline.ModelPack
 import cn.bijia.app.offline.modelPacks
 import java.util.Locale
@@ -32,7 +30,7 @@ private fun modelSize(bytes:Long) = String.format(Locale.CHINA,"%.2f GB",bytes/1
 internal fun LocalModels(a:Agent) {
     val close={ a.panel=Panel.None }
     var removing by remember { mutableStateOf<ModelPack?>(null) }
-    Dialog(onDismissRequest=close,properties=DialogProperties(usePlatformDefaultWidth=false)) {
+    BoundedDialog(close) {
         Column(Modifier.widthIn(max=520.dp).fillMaxWidth().padding(12.dp,16.dp)
             .clip(round(26)).background(ground).padding(horizontal=16.dp,vertical=10.dp)) {
             Row(verticalAlignment=Alignment.CenterVertically) {

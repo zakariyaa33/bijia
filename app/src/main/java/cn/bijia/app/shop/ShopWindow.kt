@@ -25,6 +25,7 @@ internal class Widget(val node: Node, val label: String, val parent: Widget?) {
     val id = node.viewIdResourceName.orEmpty().substringAfterLast('/')
     val search = ShopRules.searchHint.containsMatchIn("$id ${node.hintText} ${node.contentDescription} $label")
     val blocked = (!node.isEditable && (node.text?.length ?: 0) > 260) ||
+        (label.isEmpty() && !node.isEditable && ShopRules.sensitive(node.text?.toString().orEmpty())) ||
         ShopRules.unsafeControl("$label $id ${node.contentDescription}")
     val direct = node.isClickable && !node.isEditable && !blocked
     val children = mutableListOf<Widget>()
@@ -50,6 +51,20 @@ internal class Widget(val node: Node, val label: String, val parent: Widget?) {
                 candidate.label.isNotEmpty() && candidate.label != label)) return null
         return candidate
     }
+}
+
+private val orderMarker=Regex("订单编号|收货人|收货地址|支付方式|实付款|查看物流")
+
+internal fun passivePaymentNotice(node:Node,parent:Widget?,label:String):Boolean {
+    val notice="确认收货后再付款"
+    if(notice !in label || node.text?.toString()?.trim()!=label) return false
+    val rest=label.replaceFirst(notice,"")
+    return !ShopRules.sensitive(rest) && !ShopRules.terminal(rest) && !orderMarker.containsMatchIn(rest) &&
+        node.className?.toString()=="android.widget.TextView" && node.isVisibleToUser &&
+        !node.isPassword && !node.isEditable && !node.isClickable && !node.isLongClickable &&
+        node.contentDescription.isNullOrEmpty() && node.childCount==0 &&
+        parent!=null && !parent.node.isClickable && !parent.node.isEditable &&
+        node.actionList.none { it.id==Node.ACTION_CLICK || it.id==Node.ACTION_LONG_CLICK }
 }
 
 internal class ShopWindow(
@@ -149,12 +164,14 @@ internal class ShopWindow(
 
     // Only visible nodes of the explicitly requested shop participate in a capture.
     // No clipboard, notification, password field or other app's window is ever read.
-    fun inspect(): Page? {
+    fun inspect(openedProduct:String?=null): Page? {
         val root = root() ?: return null
         val items = mutableListOf<Widget>()
+        var paymentNotice=false
         // Charge every requested slot before the Binder call, including missing
         // children and nodes rejected for belonging to a different window.
-        var remaining = 619 // plus the root
+        // JD's search page includes the entire suggestion feed in its node tree.
+        var remaining = if (pkg == "com.jingdong.app.mall") 2047 else 619 // plus the root
         val seen = hashSetOf<Node>()
         fun visit(node: Node, parent: Widget?, depth: Int) {
             if (!active() || node.packageName?.toString() != pkg || node.windowId != root.windowId) return
@@ -164,7 +181,14 @@ internal class ShopWindow(
             val editable = node.isEditable
             val hint = "${node.hintText} ${node.viewIdResourceName} ${node.contentDescription}"
             val readable = visible && (!editable || ShopRules.searchHint.containsMatchIn(hint))
-            val label = if (readable) node.label() else ""
+            var label = if (readable) node.label() else ""
+            // Suppress the non-interactive pay-later explanation on a validated
+            // product only. Its widget remains blocked, including for parent taps.
+            if(!openedProduct.isNullOrBlank() && pkg==ShopRules.packages["拼多多"] &&
+                passivePaymentNotice(node,parent,label) && !ShopRules.sensitive(hint)) {
+                paymentNotice=true
+                label=""
+            }
             if (visible && ShopRules.sensitive("$label $hint")) {
                 throw NeedsManual("请自行完成验证，返回商品页后点读取")
             }
@@ -183,6 +207,16 @@ internal class ShopWindow(
         visit(root, null, 0)
         if (!active() || items.isEmpty()) return null
         val page = Page(items, root.windowId)
+        if(paymentNotice) {
+            val matched=items.any { !it.node.isEditable && ShopRules.matchesDetail(it.label,openedProduct.orEmpty()) }
+            val marker=orderMarker.find(page.text)?.value
+            val detail=ShopRules.detail.containsMatchIn(page.text)
+            if(!detail || ShopRules.terminal(page.text) || ShopRules.sensitive(page.text) ||
+                page.stage in setOf("购物车","搜索结果") || marker!=null) {
+                throw NeedsManual("无法确认商品详情，停止核价")
+            }
+            if(!matched) return null
+        }
         if (ShopRules.sensitive(page.text)) throw NeedsManual("请自行完成验证，返回商品页后点读取")
         return page
     }

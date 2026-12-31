@@ -16,7 +16,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -45,17 +47,34 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.withResumed
 
 @Composable
+internal fun BoundedDialog(close:()->Unit,content:@Composable ()->Unit) {
+    // Home already excludes system bars. Some phones measure the dialog against the
+    // entire display even though its actual window starts below the status bar.
+    BoxWithConstraints {
+        val availableWidth=maxWidth
+        val availableHeight=maxHeight
+        Dialog(onDismissRequest=close,properties=DialogProperties(usePlatformDefaultWidth=false,decorFitsSystemWindows=false)) {
+            Box(Modifier.imePadding().sizeIn(maxWidth=availableWidth,maxHeight=availableHeight)) {
+                content()
+            }
+        }
+    }
+}
+
+@Composable
 private fun Modal(a:Agent,title:String,close:()->Unit={ a.panel=Panel.None },
                   header:(@Composable ()->Unit)?=null,content:@Composable ColumnScope.()->Unit) {
-    Dialog(onDismissRequest=close,properties=DialogProperties(usePlatformDefaultWidth=false)) {
-        Column(Modifier.widthIn(max=560.dp).fillMaxWidth().padding(horizontal=13.dp,vertical=20.dp).clip(round(28))
+    BoundedDialog(close) {
+        Column(Modifier.widthIn(max=560.dp).fillMaxWidth()
+            .padding(horizontal=13.dp,vertical=20.dp).clip(round(28))
             .background(paper).padding(start=20.dp,end=20.dp,top=14.dp,bottom=20.dp)) {
             Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
                 Text(title,fontSize=20.sp,color=ink,fontWeight=FontWeight.Bold,modifier=Modifier.weight(1f))
                 RoundIcon(Icons.Rounded.Close,"关闭",close)
             }
             header?.invoke()
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(11.dp),content=content)
+            Column(Modifier.fillMaxWidth().weight(1f,fill=false).verticalScroll(rememberScrollState()),
+                verticalArrangement=Arrangement.spacedBy(11.dp),content=content)
         }
     }
 }
@@ -458,9 +477,22 @@ private fun Manual(a:Agent) {
     Field(spec,"规格与版本"){ spec=it }
     Field(shop,"店铺名称"){ shop=it }
     Field(price,"含运费总价（元）",true){ price=it }
-    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-        Box(Modifier.weight(1f)){ Field(count,"总数量（可选）",true){ count=it } }
-        Box(Modifier.weight(1f)){ Field(unit,"单位，如升"){ unit=it } }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val countLabel="总数量（可选）"
+        val labelWidth=rememberTextMeasurer().measure(countLabel,MaterialTheme.typography.bodyLarge).size.width
+        // OutlinedTextField leaves 16 dp on either side of its unfocused label.
+        val fieldWidth=with(LocalDensity.current) { labelWidth.toDp()+32.dp }
+        val quantityField:@Composable ()->Unit={ Field(count,countLabel,true){ count=it } }
+        val unitField:@Composable ()->Unit={ Field(unit,"单位，如升"){ unit=it } }
+        if(maxWidth<fieldWidth*2+8.dp) {
+            Column(verticalArrangement=Arrangement.spacedBy(11.dp)) {
+                quantityField()
+                unitField()
+            }
+        } else Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            Box(Modifier.weight(1f)){ quantityField() }
+            Box(Modifier.weight(1f)){ unitField() }
+        }
     }
     Field(note,"优惠说明（可选）"){ note=it }
     Field(link,"商品 HTTPS 链接（可选）"){ link=it }
